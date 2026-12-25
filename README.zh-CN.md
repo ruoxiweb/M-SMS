@@ -141,6 +141,27 @@ chmod +x scripts/build-macos-dmg.sh
 
 ---
 
+## 路线图
+
+### 已实现（`v0.2`）
+
+- [x] 1～N 个 USB 4G 模组与 macOS PC/SC 读卡器热插拔自动识别，按 ICCID 持久绑定
+- [x] 4G VoLTE 短信引擎（UCS2 / GSM-7 PDU 编解码、长短信拼接、验证码提取、主动发短信）
+- [x] 纯用户态软件 VoWiFi（EAP-AKA / AKA'、单卡 SOCKS5 UDP 代理、IKEv2/ESP、IMS 短信）
+- [x] 多渠道转发（Telegram、飞书、企业微信、钉钉、Bark、Webhook）
+- [x] 原生 SwiftUI macOS 应用（菜单栏弹窗 + 系统通知）与 Linux 无头单文件服务端
+- [x] 开源 ESP32-C3 + ML307 纯净透传固件
+
+### 未来计划
+
+- [ ] **更多转发渠道**：邮件（SMTP）、Slack、Pushover、Gotify 与自定义转发模板
+- [ ] **eSIM 与 SIM 工具**：集成 `lpac` 管理实体 eSIM 卡（BeeSIM / 9eSIM / 5ber），支持 USSD 查余额/流量
+- [ ] **VoWiFi 增强**：扩充更多海外运营商预设、优化 ePDG 保活与断线重连、支持来电提醒转发
+- [ ] **跨平台与分发**：官方 Homebrew Cask 源、Docker 镜像（NAS / 树莓派）、Linux `pcscd` 与 Windows PC/SC 支持
+- [ ] **交互与安全**：联系人对话视图、短信导出/备份、远程 Web UI 访问鉴权
+
+---
+
 ## 开源协议
 
 [MIT](LICENSE)

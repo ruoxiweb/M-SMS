@@ -141,6 +141,27 @@ chmod +x scripts/build-macos-dmg.sh
 
 ---
 
+## Roadmap
+
+### Shipped (`v0.2`)
+
+- [x] Auto-discovery for 1–N USB 4G modems & macOS PC/SC readers, bound by ICCID
+- [x] 4G VoLTE SMS engine (UCS2 / GSM-7 PDU, multipart reassembly, OTP extraction, outgoing SMS)
+- [x] Pure-userspace Software VoWiFi (EAP-AKA / AKA', per-SIM SOCKS5 UDP proxy, IKEv2/ESP, IMS SMS)
+- [x] Multi-channel forwarding (Telegram, Feishu, WeCom, DingTalk, Bark, Webhook)
+- [x] Native SwiftUI macOS app (Menu Bar + Notifications) & headless Linux binaries
+- [x] Open-source ESP32-C3 + ML307 transparent USB-UART bridge firmware
+
+### Planned
+
+- [ ] **More Forwarding Channels**: Email (SMTP), Slack, Pushover, Gotify, and custom message templates
+- [ ] **eSIM & SIM Management**: `lpac` integration for removable eSIM cards (BeeSIM / 9eSIM / 5ber) and USSD queries
+- [ ] **VoWiFi Improvements**: More verified carrier presets, smarter ePDG keep-alive/reconnect, and incoming call notifications
+- [ ] **Cross-Platform & Packaging**: Official Homebrew Cask tap, Docker image (NAS / Raspberry Pi), and Linux `pcscd` / Windows PC/SC support
+- [ ] **UI & Security**: Conversation thread view, SMS export/backup, and optional Web UI login for LAN/remote access
+
+---
+
 ## License
 
 [MIT](LICENSE)
