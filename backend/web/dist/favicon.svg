@@ -1,0 +1,5 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+
+<defs><linearGradient id="sea" x2="0" y2="1"><stop stop-color="#12CECD"/><stop offset="1" stop-color="#2645E8"/></linearGradient></defs><rect width="1024" height="1024" fill="url(#sea)"/>
+<path fill="#FFFFFF" fill-rule="evenodd" d="M399 182H625C789 182 875 276 875 444V494C875 667 783 757 618 757H485C430 807 361 837 278 845C260 847 252 831 263 818Q306 765 310 723C202 685 149 605 149 494V444C149 276 235 182 399 182Z M282 338a34 34 0 0 1 68 0V600a34 34 0 0 1 -68 0Z M380 406a34 34 0 0 1 68 0V600a34 34 0 0 1 -68 0Z M478 474a34 34 0 0 1 68 0V600a34 34 0 0 1 -68 0Z M576 406a34 34 0 0 1 68 0V600a34 34 0 0 1 -68 0Z M674 338a34 34 0 0 1 68 0V600a34 34 0 0 1 -68 0Z"/>
+</svg>

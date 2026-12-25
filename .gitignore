@@ -1,0 +1,33 @@
+# Firmware backups (contains device-specific NVS/WiFi credentials & factory binary)
+firmware_backup/
+*.bin
+!firmware/**/prebuilt/*.bin
+
+# Build outputs
+/dist/
+/build/
+/bin/
+backend/msms
+backend/msms-*
+desktop/build/
+backend/web/dist/assets/
+firmware/**/build/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# Local data & secrets
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+config.local.yaml
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

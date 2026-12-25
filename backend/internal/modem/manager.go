@@ -1,0 +1,1266 @@
+package modem
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"log"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/m-sms/m-sms/internal/forwarder"
+	"github.com/m-sms/m-sms/internal/model"
+	"github.com/m-sms/m-sms/internal/pdu"
+	"github.com/m-sms/m-sms/internal/simauth"
+	"github.com/m-sms/m-sms/internal/store"
+	"github.com/m-sms/m-sms/internal/vowifi"
+	"go.bug.st/serial"
+)
+
+type EventFunc func(ev model.Event)
+
+type Manager struct {
+	store        *store.Store
+	emit         EventFunc
+	reassembler  *pdu.Reassembler
+	vowifiRunner *vowifi.Runner
+
+	mu          sync.RWMutex
+	devices     map[string]*serialDevice // keyed by port path
+	bySlot      map[string]*serialDevice // keyed by slot ID
+	pcscBySlot  map[string]string        // slot ID -> PC/SC reader name
+	pcscSlots   map[string]string        // PC/SC reader name -> slot ID
+
+	rootCtx context.Context
+	stopCh  chan struct{}
+}
+
+type serialDevice struct {
+	portPath string
+	port     serial.Port
+	slotID   string
+	mu       sync.Mutex
+	closed   bool
+	cancel   context.CancelFunc
+
+	respMu   sync.Mutex
+	respCh   chan string
+	inCmd    bool
+	urcLines chan string
+}
+
+func NewManager(st *store.Store, emit EventFunc) *Manager {
+	if emit == nil {
+		emit = func(model.Event) {}
+	}
+	return &Manager{
+		store:        st,
+		emit:         emit,
+		reassembler:  pdu.NewReassembler(),
+		vowifiRunner: vowifi.NewRunner(),
+		devices:      make(map[string]*serialDevice),
+		bySlot:       make(map[string]*serialDevice),
+		pcscBySlot:   make(map[string]string),
+		pcscSlots:    make(map[string]string),
+		rootCtx:      context.Background(),
+		stopCh:       make(chan struct{}),
+	}
+}
+
+func (m *Manager) Start(ctx context.Context) {
+	m.rootCtx = ctx
+	// Mark any previously stored non-virtual slots offline on startup until rediscovered
+	if slots, err := m.store.ListSlots(); err == nil {
+		for _, sl := range slots {
+			if !sl.Virtual && sl.Status != "offline" {
+				sl.Status = "offline"
+				_ = m.store.UpsertSlot(sl)
+			}
+		}
+	}
+
+	go m.scanLoop(ctx)
+	go m.flushMultipartLoop(ctx)
+}
+
+func (m *Manager) Stop() {
+	close(m.stopCh)
+	m.vowifiRunner.StopAll()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, dev := range m.devices {
+		dev.close()
+	}
+}
+
+func discoverCandidatePorts() []string {
+	var patterns []string
+	switch runtime.GOOS {
+	case "darwin":
+		patterns = []string{"/dev/cu.usbmodem*", "/dev/cu.usbserial*"}
+	case "linux":
+		patterns = []string{"/dev/ttyUSB*", "/dev/ttyACM*"}
+	default:
+		ports, err := serial.GetPortsList()
+		if err != nil {
+			return nil
+		}
+		sort.Strings(ports)
+		return ports
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, pat := range patterns {
+		matches, _ := filepath.Glob(pat)
+		for _, p := range matches {
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				out = append(out, p)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (m *Manager) scanLoop(ctx context.Context) {
+	m.scanOnce(ctx)
+	ticker := time.NewTicker(4 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.stopCh:
+			return
+		case <-ticker.C:
+			m.scanOnce(ctx)
+		}
+	}
+}
+
+func (m *Manager) scanOnce(ctx context.Context) {
+	ports := discoverCandidatePorts()
+	present := make(map[string]bool, len(ports))
+	for _, p := range ports {
+		present[p] = true
+	}
+
+	// Disconnect removed ports
+	m.mu.Lock()
+	var removed []*serialDevice
+	for p, dev := range m.devices {
+		if !present[p] || dev.closed {
+			removed = append(removed, dev)
+			delete(m.devices, p)
+			if dev.slotID != "" && m.bySlot[dev.slotID] == dev {
+				delete(m.bySlot, dev.slotID)
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	for _, dev := range removed {
+		dev.close()
+		if dev.slotID != "" {
+			if sl, err := m.store.GetSlot(dev.slotID); err == nil && sl != nil && !sl.Virtual {
+				sl.Status = "offline"
+				sl.NetworkType = "Offline"
+				sl.SignalPercent = 0
+				_ = m.store.UpsertSlot(*sl)
+				m.emit(model.Event{Type: "slot_update", Payload: sl, Timestamp: time.Now()})
+			}
+		}
+	}
+
+	// Connect new ports
+	for _, p := range ports {
+		m.mu.RLock()
+		_, exists := m.devices[p]
+		m.mu.RUnlock()
+		if exists {
+			continue
+		}
+		go m.attachPort(ctx, p)
+	}
+
+	// Scan native PC/SC USB smart card readers (for pure Route A VoWiFi SIMs)
+	m.scanPCSC(ctx)
+}
+
+func (m *Manager) scanPCSC(ctx context.Context) {
+	readers, err := simauth.ListPCSCReaders()
+	if err != nil {
+		return
+	}
+	active := make(map[string]bool, len(readers))
+	for _, r := range readers {
+		if r.CardPresent {
+			active[r.Name] = true
+		}
+	}
+
+	// Mark removed PC/SC readers offline
+	m.mu.Lock()
+	var removedSlots []string
+	for rName, slotID := range m.pcscSlots {
+		if !active[rName] {
+			delete(m.pcscSlots, rName)
+			delete(m.pcscBySlot, slotID)
+			removedSlots = append(removedSlots, slotID)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, slotID := range removedSlots {
+		m.vowifiRunner.Stop(slotID)
+		if sl, err := m.store.GetSlot(slotID); err == nil && sl != nil && !sl.Virtual {
+			sl.Status = "offline"
+			sl.NetworkType = "Card Removed"
+			sl.VoWiFi.IMSState = "idle"
+			_ = m.store.UpsertSlot(*sl)
+			m.emit(model.Event{Type: "slot_update", Payload: sl, Timestamp: time.Now()})
+		}
+	}
+
+	// Attach newly inserted cards in PC/SC readers
+	for _, r := range readers {
+		if !r.CardPresent {
+			continue
+		}
+		m.mu.RLock()
+		_, known := m.pcscSlots[r.Name]
+		m.mu.RUnlock()
+		if known {
+			continue
+		}
+		go m.attachPCSCReader(ctx, r.Name)
+	}
+}
+
+func (m *Manager) attachPCSCReader(ctx context.Context, readerName string) {
+	tr, err := simauth.OpenPCSCReader(readerName)
+	if err != nil {
+		return
+	}
+	client := simauth.NewClient(tr)
+	id, err := client.ReadIdentity(ctx)
+	_ = tr.Close()
+	if err != nil || id == nil {
+		return
+	}
+
+	slotID := "pcsc-" + strings.NewReplacer(" ", "_", "/", "_").Replace(readerName)
+	if id.ICCID != "" {
+		slotID = "sim-" + id.ICCID
+	}
+
+	mccmnc := id.MCC + id.MNC
+	slot := model.Slot{
+		ID:            slotID,
+		ICCID:         id.ICCID,
+		IMSI:          id.IMSI,
+		Port:          readerName,
+		Model:         "PC/SC CCID Reader",
+		Firmware:      "Native PCSC.framework",
+		Operator:      store.FormatOperatorName(mccmnc),
+		MCCMNC:        mccmnc,
+		SignalCSQ:     31,
+		SignalPercent: 100,
+		NetworkType:   "VoWiFi (PC/SC)",
+		Mode:          "vowifi",
+		Status:        "online",
+		VoWiFi: model.VoWiFiConfig{
+			Enabled:  true,
+			EPDGHost: id.EPDGHost,
+			IMSState: "idle",
+		},
+		LastSeen: time.Now(),
+	}
+
+	if existing, err := m.store.GetSlot(slotID); err == nil && existing != nil {
+		slot.Alias = existing.Alias
+		slot.Note = existing.Note
+		slot.PhoneNumber = existing.PhoneNumber
+		slot.VoWiFi = existing.VoWiFi
+		if slot.VoWiFi.EPDGHost == "" {
+			slot.VoWiFi.EPDGHost = id.EPDGHost
+		}
+		slot.CreatedAt = existing.CreatedAt
+	} else {
+		slot.Alias = slot.Operator
+		if slot.Alias == "" || slot.Alias == "Unknown" {
+			slot.Alias = readerName
+		}
+	}
+
+	m.mu.Lock()
+	m.pcscSlots[readerName] = slotID
+	m.pcscBySlot[slotID] = readerName
+	m.mu.Unlock()
+
+	_ = m.store.UpsertSlot(slot)
+	m.emit(model.Event{Type: "slot_update", Payload: slot, Timestamp: time.Now()})
+}
+
+// ReadSIMIdentity performs live USIM/ISIM APDU introspection on an AT modem or PC/SC reader slot.
+func (m *Manager) ReadSIMIdentity(ctx context.Context, slotID string) (*simauth.SIMIdentity, error) {
+	sl, err := m.store.GetSlot(slotID)
+	if err != nil || sl == nil {
+		return nil, fmt.Errorf("slot not found")
+	}
+	if sl.Virtual {
+		mcc := "310"
+		mnc := "260"
+		if len(sl.IMSI) >= 6 {
+			mcc = sl.IMSI[:3]
+			mnc = sl.IMSI[3:6]
+		}
+		return &simauth.SIMIdentity{
+			ICCID:     sl.ICCID,
+			IMSI:      sl.IMSI,
+			MCC:       mcc,
+			MNC:       mnc,
+			MNCLength: len(mnc),
+			USIMAID:   "A0000000871002FFFFFFFF8907090000",
+			ISIMAID:   "A0000000871004FFFFFFFF8907090000",
+			IMPI:      fmt.Sprintf("%s@ims.mnc%s.mcc%s.3gppnetwork.org", sl.IMSI, mnc, mcc),
+			IMPU:      fmt.Sprintf("sip:%s@ims.mnc%s.mcc%s.3gppnetwork.org", sl.IMSI, mnc, mcc),
+			Domain:    fmt.Sprintf("ims.mnc%s.mcc%s.3gppnetwork.org", mnc, mcc),
+			EPDGHost:  sl.VoWiFi.EPDGHost,
+		}, nil
+	}
+
+	tr, err := m.openSIMTransport(slotID)
+	if err != nil {
+		return nil, err
+	}
+	defer tr.Close()
+	return simauth.NewClient(tr).ReadIdentity(ctx)
+}
+
+func (m *Manager) openSIMTransport(slotID string) (simauth.CardTransport, error) {
+	m.mu.RLock()
+	rName, isPCSC := m.pcscBySlot[slotID]
+	dev, isAT := m.bySlot[slotID]
+	m.mu.RUnlock()
+
+	if isPCSC {
+		return simauth.OpenPCSCReader(rName)
+	}
+	if isAT {
+		return simauth.NewATTransport(func(cmd string) (string, error) {
+			return dev.execAT(cmd, 3*time.Second)
+		}), nil
+	}
+	return nil, fmt.Errorf("slot %s has no connected AT modem or PC/SC reader", slotID)
+}
+
+// ConnectVoWiFi starts the Route A Software VoWiFi engine (SIM APDU -> ePDG IKEv2/EAP-AKA -> ESP -> IMS SIP).
+func (m *Manager) ConnectVoWiFi(slotID string) error {
+	sl, err := m.store.GetSlot(slotID)
+	if err != nil || sl == nil {
+		return fmt.Errorf("slot not found")
+	}
+
+	if sl.Virtual {
+		sl.VoWiFi.Enabled = true
+		sl.VoWiFi.IMSState = "registered"
+		sl.VoWiFi.LastError = ""
+		_ = m.store.UpsertSlot(*sl)
+		m.emit(model.Event{Type: "slot_update", Payload: sl, Timestamp: time.Now()})
+		m.emit(model.Event{
+			Type:      "at_log",
+			Payload:   map[string]string{"slot_id": slotID, "dir": "rx", "line": "[VoWiFi] Virtual ePDG + IMS SIP registered (demo slot)"},
+			Timestamp: time.Now(),
+		})
+		return nil
+	}
+
+	tr, err := m.openSIMTransport(slotID)
+	if err != nil {
+		return err
+	}
+	client := simauth.NewClient(tr)
+
+	return m.vowifiRunner.Start(
+		m.rootCtx,
+		slotID,
+		client,
+		sl.VoWiFi.EPDGHost,
+		sl.VoWiFi.ProxyURL,
+		vowifi.SessionCallbacks{
+			OnState: func(state, errMsg string) {
+				if state == "idle" || state == "error" {
+					_ = tr.Close()
+				}
+				if cur, err := m.store.GetSlot(slotID); err == nil && cur != nil {
+					cur.VoWiFi.Enabled = true
+					cur.VoWiFi.IMSState = state
+					cur.VoWiFi.LastError = errMsg
+					if state == "registered" {
+						cur.NetworkType = "VoWiFi (IMS OK)"
+					}
+					_ = m.store.UpsertSlot(*cur)
+					m.emit(model.Event{Type: "slot_update", Payload: cur, Timestamp: time.Now()})
+				}
+			},
+			OnLog: func(line string) {
+				m.emit(model.Event{
+					Type:      "at_log",
+					Payload:   map[string]string{"slot_id": slotID, "dir": "rx", "line": line},
+					Timestamp: time.Now(),
+				})
+			},
+			OnSMS: func(fullPDUHex string) {
+				m.handleIncomingPDU(slotID, fullPDUHex, "vowifi")
+			},
+		},
+	)
+}
+
+// DisconnectVoWiFi stops an active Route A VoWiFi tunnel on a slot.
+func (m *Manager) DisconnectVoWiFi(slotID string) error {
+	m.vowifiRunner.Stop(slotID)
+	if cur, err := m.store.GetSlot(slotID); err == nil && cur != nil {
+		cur.VoWiFi.IMSState = "idle"
+		cur.VoWiFi.LastError = ""
+		_ = m.store.UpsertSlot(*cur)
+		m.emit(model.Event{Type: "slot_update", Payload: cur, Timestamp: time.Now()})
+	}
+	return nil
+}
+
+func (m *Manager) attachPort(parentCtx context.Context, portPath string) {
+	mode := &serial.Mode{BaudRate: 115200, DataBits: 8, Parity: serial.NoParity, StopBits: serial.OneStopBit}
+	sp, err := serial.Open(portPath, mode)
+	if err != nil {
+		return
+	}
+	_ = sp.SetReadTimeout(250 * time.Millisecond)
+
+	devCtx, cancel := context.WithCancel(parentCtx)
+	dev := &serialDevice{
+		portPath: portPath,
+		port:     sp,
+		cancel:   cancel,
+		respCh:   make(chan string, 128),
+		urcLines: make(chan string, 128),
+	}
+
+	m.mu.Lock()
+	if _, exists := m.devices[portPath]; exists {
+		m.mu.Unlock()
+		dev.close()
+		return
+	}
+	m.devices[portPath] = dev
+	m.mu.Unlock()
+
+	go dev.readLoop(devCtx)
+
+	// Probe whether this serial port is an AT modem / M-SMS bridge
+	bridgeResp, _ := dev.execAT("AT#MSMS_INFO", 800*time.Millisecond)
+	atResp, atErr := dev.execAT("AT", 1200*time.Millisecond)
+	if atErr != nil && !strings.Contains(bridgeResp, "+MSMS:") {
+		// Not an AT modem or M-SMS bridge; release port cleanly
+		m.detachDevice(dev)
+		return
+	}
+
+	_, _ = dev.execAT("ATE0", 600*time.Millisecond)
+
+	slot := m.pollDeviceStatus(dev, bridgeResp, atResp)
+	dev.slotID = slot.ID
+
+	m.mu.Lock()
+	m.bySlot[slot.ID] = dev
+	m.mu.Unlock()
+
+	if err := m.store.UpsertSlot(slot); err != nil {
+		log.Printf("[modem] upsert slot %s error: %v", slot.ID, err)
+	}
+	m.emit(model.Event{Type: "slot_update", Payload: slot, Timestamp: time.Now()})
+
+	// Configure SMS PDU mode + URC if SIM ready
+	if slot.Status == "online" {
+		_, _ = dev.execAT("AT+CMGF=0", 800*time.Millisecond)
+		_, _ = dev.execAT("AT+CNMI=2,1,0,0,0", 800*time.Millisecond)
+		m.syncStoredSMS(dev, slot)
+	}
+
+	// Start per-device URC & periodic status polling loop
+	go m.deviceLoop(devCtx, dev)
+}
+
+func (m *Manager) detachDevice(dev *serialDevice) {
+	dev.close()
+	m.mu.Lock()
+	if cur, ok := m.devices[dev.portPath]; ok && cur == dev {
+		delete(m.devices, dev.portPath)
+	}
+	if dev.slotID != "" && m.bySlot[dev.slotID] == dev {
+		delete(m.bySlot, dev.slotID)
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) deviceLoop(ctx context.Context, dev *serialDevice) {
+	statusTicker := time.NewTicker(15 * time.Second)
+	smsTicker := time.NewTicker(25 * time.Second)
+	defer statusTicker.Stop()
+	defer smsTicker.Stop()
+
+	expectCMTPDU := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case line, ok := <-dev.urcLines:
+			if !ok {
+				return
+			}
+			m.emit(model.Event{
+				Type: "at_log",
+				Payload: map[string]string{
+					"slot_id": dev.slotID,
+					"dir":     "rx",
+					"line":    line,
+				},
+				Timestamp: time.Now(),
+			})
+			if expectCMTPDU {
+				expectCMTPDU = false
+				m.handleIncomingPDU(dev.slotID, line, "4g")
+			} else if strings.HasPrefix(line, "+CMT:") {
+				expectCMTPDU = true
+			} else if strings.HasPrefix(line, "+CMTI:") {
+				if sl, err := m.store.GetSlot(dev.slotID); err == nil && sl != nil {
+					m.syncStoredSMS(dev, *sl)
+				}
+			}
+		case <-statusTicker.C:
+			if dev.closed {
+				return
+			}
+			sl, _ := m.store.GetSlot(dev.slotID)
+			bridgeInfo := ""
+			if sl != nil {
+				bridgeInfo = sl.BridgeInfo
+			}
+			atResp, _ := dev.execAT("AT", 1000*time.Millisecond)
+			updated := m.pollDeviceStatus(dev, bridgeInfo, atResp)
+			if updated.ID != dev.slotID && updated.ICCID != "" {
+				// SIM inserted after boot
+				m.mu.Lock()
+				delete(m.bySlot, dev.slotID)
+				dev.slotID = updated.ID
+				m.bySlot[dev.slotID] = dev
+				m.mu.Unlock()
+			}
+			_ = m.store.UpsertSlot(updated)
+			m.emit(model.Event{Type: "slot_update", Payload: updated, Timestamp: time.Now()})
+		case <-smsTicker.C:
+			if dev.closed {
+				return
+			}
+			if sl, err := m.store.GetSlot(dev.slotID); err == nil && sl != nil && sl.Status == "online" {
+				m.syncStoredSMS(dev, *sl)
+			}
+		}
+	}
+}
+
+func (m *Manager) pollDeviceStatus(dev *serialDevice, bridgeResp, atResp string) model.Slot {
+	slot := model.Slot{
+		Port:      dev.portPath,
+		Status:    "connecting",
+		Mode:      "4g",
+		SignalCSQ: 99,
+		LastSeen:  time.Now(),
+	}
+	if strings.Contains(bridgeResp, "+MSMS:") {
+		for _, line := range strings.Split(bridgeResp, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "+MSMS:") {
+				slot.BridgeInfo = strings.TrimSpace(strings.TrimPrefix(line, "+MSMS:"))
+			}
+		}
+	}
+
+	if strings.Contains(atResp, "OK") {
+		if ati, err := dev.execAT("ATI", 1000*time.Millisecond); err == nil {
+			lines := cleanATLines(ati)
+			if len(lines) >= 2 {
+				slot.Model = lines[1]
+			} else if len(lines) == 1 {
+				slot.Model = lines[0]
+			}
+			if len(lines) >= 3 {
+				slot.Firmware = lines[2]
+			}
+		}
+		if cpin, err := dev.execAT("AT+CPIN?", 1000*time.Millisecond); err == nil && strings.Contains(cpin, "READY") {
+			slot.Status = "online"
+			// Read ICCID (try AT+MCCID then AT+ICCID then AT+CCID)
+			for _, cmd := range []string{"AT+MCCID", "AT+ICCID", "AT+CCID"} {
+				if r, err := dev.execAT(cmd, 800*time.Millisecond); err == nil {
+					if id := extractDigits(r, 18, 22); id != "" {
+						slot.ICCID = id
+						break
+					}
+				}
+			}
+			if r, err := dev.execAT("AT+CIMI", 800*time.Millisecond); err == nil {
+				slot.IMSI = extractDigits(r, 14, 16)
+			}
+			if r, err := dev.execAT("AT+CSQ", 800*time.Millisecond); err == nil {
+				slot.SignalCSQ, slot.SignalPercent = parseCSQ(r)
+			}
+			if r, err := dev.execAT("AT+COPS?", 1000*time.Millisecond); err == nil {
+				slot.MCCMNC = parseCOPS(r)
+				if slot.MCCMNC == "" && len(slot.IMSI) >= 5 {
+					slot.MCCMNC = slot.IMSI[:5]
+				}
+				slot.Operator = store.FormatOperatorName(slot.MCCMNC)
+			}
+			if r, err := dev.execAT("AT+CEREG?", 800*time.Millisecond); err == nil {
+				if strings.Contains(r, ",1") || strings.Contains(r, ",5") {
+					slot.NetworkType = "4G LTE"
+				} else {
+					slot.NetworkType = "Searching"
+				}
+			}
+			if r, err := dev.execAT("AT+CAVIMS?", 800*time.Millisecond); err == nil && strings.Contains(r, ": 1") {
+				slot.VoLTEEnabled = true
+			}
+			if r, err := dev.execAT("AT+CIREG?", 800*time.Millisecond); err == nil && strings.Contains(r, ",1,") {
+				slot.IMSRegistered = true
+				slot.VoLTEEnabled = true
+			}
+		} else {
+			slot.Status = "no_sim"
+			slot.NetworkType = "No SIM"
+		}
+	} else {
+		slot.Status = "offline"
+		slot.NetworkType = "Modem No Reply"
+		if slot.Model == "" && slot.BridgeInfo != "" {
+			slot.Model = "ESP32 Bridge (Modem Sleeping)"
+		}
+	}
+
+	// Determine persistent Slot ID (ICCID preferred, fallback to port base name)
+	if slot.ICCID != "" {
+		slot.ID = "sim-" + slot.ICCID
+	} else {
+		base := filepath.Base(dev.portPath)
+		base = strings.NewReplacer(".", "_", "/", "_").Replace(base)
+		slot.ID = "port-" + base
+	}
+
+	// Preserve user-configured alias/mode/vowifi if slot already exists in DB
+	if existing, err := m.store.GetSlot(slot.ID); err == nil && existing != nil {
+		slot.Alias = existing.Alias
+		slot.Note = existing.Note
+		slot.PhoneNumber = existing.PhoneNumber
+		slot.Mode = existing.Mode
+		slot.VoWiFi = existing.VoWiFi
+		slot.CreatedAt = existing.CreatedAt
+	} else {
+		if slot.Operator != "" && slot.Operator != "Unknown" {
+			slot.Alias = slot.Operator
+		} else if slot.Model != "" {
+			slot.Alias = slot.Model
+		} else {
+			slot.Alias = filepath.Base(dev.portPath)
+		}
+		if len(slot.IMSI) >= 6 && !strings.HasPrefix(slot.IMSI, "460") {
+			slot.Mode = "vowifi"
+			slot.VoWiFi.Enabled = true
+			slot.VoWiFi.EPDGHost = vowifi.DeriveEPDGHost(slot.IMSI[:3], slot.IMSI[3:6])
+			slot.VoWiFi.IMSState = "idle"
+		}
+	}
+
+	return slot
+}
+
+func (m *Manager) syncStoredSMS(dev *serialDevice, slot model.Slot) {
+	resp, err := dev.execAT("AT+CMGL=4", 3500*time.Millisecond)
+	if err != nil || !strings.Contains(resp, "+CMGL:") {
+		return
+	}
+	lines := strings.Split(resp, "\n")
+	var indices []int
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(line, "+CMGL:") && i+1 < len(lines) {
+			idx := parseCMGLIndex(line)
+			pduHex := strings.TrimSpace(lines[i+1])
+			if pduHex != "" && !strings.HasPrefix(pduHex, "+") && pduHex != "OK" {
+				m.handleIncomingPDU(slot.ID, pduHex, "4g")
+				if idx >= 0 {
+					indices = append(indices, idx)
+				}
+			}
+			i++
+		}
+	}
+	// Delete read messages from SIM storage so 50-slot SIM buffer never overflows
+	for _, idx := range indices {
+		_, _ = dev.execAT(fmt.Sprintf("AT+CMGD=%d", idx), 1000*time.Millisecond)
+	}
+}
+
+func (m *Manager) handleIncomingPDU(slotID, pduHex, channel string) {
+	decoded, err := pdu.Decode(pduHex)
+	if err != nil {
+		log.Printf("[pdu] decode error on %s: %v", slotID, err)
+		return
+	}
+	assembled, ready := m.reassembler.Add(slotID, decoded)
+	if !ready {
+		return
+	}
+	m.recordAndForwardSMS(slotID, assembled.Sender, assembled.Text, channel, assembled.Encoding, assembled.Timestamp)
+}
+
+func (m *Manager) flushMultipartLoop(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.stopCh:
+			return
+		case <-ticker.C:
+			for _, item := range m.reassembler.FlushExpired(45 * time.Second) {
+				m.recordAndForwardSMS(item.SlotID, item.SMS.Sender, item.SMS.Text, "4g", item.SMS.Encoding, item.SMS.Timestamp)
+			}
+		}
+	}
+}
+
+func (m *Manager) recordAndForwardSMS(slotID, sender, content, channel, encoding string, ts time.Time) model.Message {
+	alias := slotID
+	if sl, err := m.store.GetSlot(slotID); err == nil && sl != nil && sl.Alias != "" {
+		alias = sl.Alias
+	}
+	msg := model.Message{
+		SlotID:        slotID,
+		SlotAlias:     alias,
+		Direction:     "in",
+		Peer:          sender,
+		Content:       content,
+		OTPCode:       pdu.ExtractOTP(content),
+		Channel:       channel,
+		Encoding:      encoding,
+		Timestamp:     ts,
+		ForwardStatus: "none",
+		IsRead:        false,
+	}
+	id, err := m.store.InsertMessage(msg)
+	if err != nil {
+		log.Printf("[store] insert sms error: %v", err)
+		return msg
+	}
+	msg.ID = id
+	m.emit(model.Event{Type: "message_new", Payload: msg, Timestamp: time.Now()})
+	if sl, err := m.store.GetSlot(slotID); err == nil && sl != nil {
+		if slots, err := m.store.ListSlots(); err == nil {
+			for _, s := range slots {
+				if s.ID == slotID {
+					m.emit(model.Event{Type: "slot_update", Payload: s, Timestamp: time.Now()})
+					break
+				}
+			}
+		}
+	}
+
+	go m.dispatchForwarders(msg)
+	return msg
+}
+
+func (m *Manager) dispatchForwarders(msg model.Message) {
+	fws, err := m.store.ListForwarders()
+	if err != nil {
+		return
+	}
+	matched := 0
+	okCount := 0
+	for _, fw := range fws {
+		if !forwarder.Match(fw, msg) {
+			continue
+		}
+		matched++
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		err := forwarder.Send(ctx, fw, msg)
+		cancel()
+
+		logEntry := model.ForwardLog{
+			MessageID:     msg.ID,
+			ForwarderID:   fw.ID,
+			ForwarderName: fw.Name,
+			Status:        "ok",
+			Timestamp:     time.Now(),
+		}
+		if err != nil {
+			logEntry.Status = "error"
+			logEntry.Error = err.Error()
+		} else {
+			okCount++
+		}
+		logEntry.ID, _ = m.store.InsertForwardLog(logEntry)
+		m.emit(model.Event{Type: "forward_log", Payload: logEntry, Timestamp: time.Now()})
+	}
+
+	if matched > 0 {
+		status := "failed"
+		if okCount == matched {
+			status = "sent"
+		} else if okCount > 0 {
+			status = "partial"
+		}
+		_ = m.store.UpdateMessageForwardStatus(msg.ID, status)
+		msg.ForwardStatus = status
+		m.emit(model.Event{Type: "message_update", Payload: msg, Timestamp: time.Now()})
+	}
+}
+
+// ExecAT sends an interactive AT command to a connected hardware slot.
+func (m *Manager) ExecAT(slotID, cmd string) (string, error) {
+	m.mu.RLock()
+	dev, ok := m.bySlot[slotID]
+	m.mu.RUnlock()
+	if !ok {
+		// Check if it's a virtual slot
+		if sl, err := m.store.GetSlot(slotID); err == nil && sl != nil && sl.Virtual {
+			return mockATResponse(*sl, cmd), nil
+		}
+		return "", fmt.Errorf("device for slot %s is not connected", slotID)
+	}
+	m.emit(model.Event{
+		Type:      "at_log",
+		Payload:   map[string]string{"slot_id": slotID, "dir": "tx", "line": cmd},
+		Timestamp: time.Now(),
+	})
+	resp, err := dev.execAT(cmd, 3*time.Second)
+	m.emit(model.Event{
+		Type:      "at_log",
+		Payload:   map[string]string{"slot_id": slotID, "dir": "rx", "line": resp},
+		Timestamp: time.Now(),
+	})
+	return resp, err
+}
+
+// HardReset triggers AT#MSMS_HARD_RESET on ESP32 bridge boards or AT+CFUN=1,1 on standard modems.
+func (m *Manager) HardReset(slotID string) (string, error) {
+	sl, err := m.store.GetSlot(slotID)
+	if err != nil || sl == nil {
+		return "", fmt.Errorf("slot not found")
+	}
+	if sl.Virtual {
+		return "+MSMS: virtual_slot_restarted\r\nOK", nil
+	}
+	cmd := "AT+CFUN=1,1"
+	if sl.BridgeInfo != "" {
+		cmd = "AT#MSMS_HARD_RESET"
+	}
+	return m.ExecAT(slotID, cmd)
+}
+
+// SendSMS sends an outgoing SMS from a real hardware slot or virtual slot.
+func (m *Manager) SendSMS(slotID, recipient, text string) (*model.Message, error) {
+	sl, err := m.store.GetSlot(slotID)
+	if err != nil || sl == nil {
+		return nil, fmt.Errorf("slot not found")
+	}
+
+	channel := "4g"
+	if sl.Virtual {
+		channel = "virtual"
+		if sl.Mode == "vowifi" {
+			channel = "vowifi"
+		}
+	} else {
+		m.mu.RLock()
+		dev, ok := m.bySlot[slotID]
+		m.mu.RUnlock()
+		if !ok {
+			return nil, fmt.Errorf("hardware slot %s is offline", slotID)
+		}
+		pduHex, tpduLen, err := pdu.EncodeSubmit(recipient, text)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := dev.execAT("AT+CMGF=0", 1000*time.Millisecond); err != nil {
+			return nil, err
+		}
+		if err := dev.sendPDUSubmit(tpduLen, pduHex); err != nil {
+			return nil, err
+		}
+	}
+
+	msg := model.Message{
+		SlotID:        slotID,
+		SlotAlias:     sl.Alias,
+		Direction:     "out",
+		Peer:          recipient,
+		Content:       text,
+		Channel:       channel,
+		Encoding:      "UCS2",
+		Timestamp:     time.Now(),
+		ForwardStatus: "none",
+		IsRead:        true,
+	}
+	msg.ID, err = m.store.InsertMessage(msg)
+	if err != nil {
+		return nil, err
+	}
+	m.emit(model.Event{Type: "message_new", Payload: msg, Timestamp: time.Now()})
+	return &msg, nil
+}
+
+// CreateVirtualSlot creates a realistic simulated 4G or overseas VoWiFi slot for testing 1-to-N UI & forwarders.
+func (m *Manager) CreateVirtualSlot(kind string) (*model.Slot, error) {
+	now := time.Now()
+	suffix := fmt.Sprintf("%04d", now.UnixNano()%10000)
+	var sl model.Slot
+	if kind == "vowifi" {
+		sl = model.Slot{
+			ID:            "virt-us-" + suffix,
+			ICCID:         "890126088234" + suffix + "9901",
+			IMSI:          "31026099123" + suffix,
+			PhoneNumber:   "+1 (415) 555-" + suffix,
+			Alias:         "Ultra Mobile 美卡 #" + suffix[2:],
+			Port:          "PC/SC Virtual Reader",
+			Model:         "PC/SC CCID + Software VoWiFi",
+			Firmware:      "M-SMS VoWiFi Stack",
+			Operator:      "T-Mobile / Ultra US",
+			MCCMNC:        "310260",
+			SignalCSQ:     31,
+			SignalPercent: 100,
+			NetworkType:   "VoWiFi (ePDG)",
+			Mode:          "vowifi",
+			Status:        "virtual",
+			Virtual:       true,
+			VoWiFi: model.VoWiFiConfig{
+				Enabled:       true,
+				CarrierPreset: "us-tmobile",
+				EPDGHost:      "epdg.epc.mnc260.mcc310.pub.3gppnetwork.org",
+				ProxyURL:      "socks5://127.0.0.1:7890",
+				IMSState:      "registered",
+			},
+			LastSeen:  now,
+			CreatedAt: now,
+		}
+	} else {
+		sl = model.Slot{
+			ID:            "virt-cn-" + suffix,
+			ICCID:         "898601268010" + suffix + "5474",
+			IMSI:          "46001478602" + suffix,
+			PhoneNumber:   "186-0000-" + suffix,
+			Alias:         "中国联通主卡 #" + suffix[2:],
+			Port:          "/dev/cu.usbmodem-virt" + suffix[2:],
+			Model:         "ML307A-DSLN",
+			Firmware:      "ML307A-DSLN-MTSH1S00",
+			BridgeInfo:    "bridge=esp32c3,ver=1.0.1,rx=4,tx=3,en=5",
+			Operator:      "中国联通",
+			MCCMNC:        "46001",
+			SignalCSQ:     24,
+			SignalPercent: 77,
+			NetworkType:   "4G LTE",
+			VoLTEEnabled:  true,
+			IMSRegistered: true,
+			Mode:          "4g",
+			Status:        "virtual",
+			Virtual:       true,
+			LastSeen:      now,
+			CreatedAt:     now,
+		}
+	}
+	if err := m.store.UpsertSlot(sl); err != nil {
+		return nil, err
+	}
+	m.emit(model.Event{Type: "slot_update", Payload: sl, Timestamp: time.Now()})
+	return &sl, nil
+}
+
+// SimulateIncomingSMS injects a test SMS into a slot to verify OTP extraction & real forwarding channels.
+func (m *Manager) SimulateIncomingSMS(slotID, sender, content string) (*model.Message, error) {
+	sl, err := m.store.GetSlot(slotID)
+	if err != nil || sl == nil {
+		return nil, fmt.Errorf("slot not found")
+	}
+	ch := "4g"
+	if sl.Mode == "vowifi" {
+		ch = "vowifi"
+	}
+	if sender == "" {
+		if ch == "vowifi" {
+			sender = "+18005550199"
+		} else {
+			sender = "106900861234"
+		}
+	}
+	if content == "" {
+		if ch == "vowifi" {
+			content = "Your Apple ID verification code is: 482910. Do not share this code with anyone."
+		} else {
+			content = "【M-SMS测试】您的动态验证码为 659284，5分钟内有效，请勿泄露给他人。"
+		}
+	}
+	msg := m.recordAndForwardSMS(slotID, sender, content, ch, "UCS2", time.Now())
+	return &msg, nil
+}
+
+// ---- Low-level serial device helpers ----
+
+func (d *serialDevice) close() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return
+	}
+	d.closed = true
+	if d.cancel != nil {
+		d.cancel()
+	}
+	if d.port != nil {
+		_ = d.port.Close()
+	}
+}
+
+func (d *serialDevice) readLoop(ctx context.Context) {
+	scanner := bufio.NewScanner(d.port)
+	buf := make([]byte, 0, 4096)
+	scanner.Buffer(buf, 32768)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		if !scanner.Scan() {
+			if ctx.Err() != nil || d.closed {
+				return
+			}
+			// Read timeout returns EOF/nil err depending on driver; brief pause and retry if still open
+			if err := scanner.Err(); err != nil && !strings.Contains(strings.ToLower(err.Error()), "timeout") {
+				d.close()
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+			scanner = bufio.NewScanner(d.port)
+			scanner.Buffer(buf, 32768)
+			continue
+		}
+		line := strings.TrimRight(scanner.Text(), "\r\n")
+		if line == "" {
+			continue
+		}
+		d.respMu.Lock()
+		inCmd := d.inCmd
+		d.respMu.Unlock()
+		if inCmd {
+			select {
+			case d.respCh <- line:
+			default:
+			}
+		} else {
+			select {
+			case d.urcLines <- line:
+			default:
+			}
+		}
+	}
+}
+
+func (d *serialDevice) execAT(cmd string, timeout time.Duration) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return "", fmt.Errorf("port closed")
+	}
+
+	// Drain stale responses
+	for len(d.respCh) > 0 {
+		<-d.respCh
+	}
+
+	d.respMu.Lock()
+	d.inCmd = true
+	d.respMu.Unlock()
+	defer func() {
+		d.respMu.Lock()
+		d.inCmd = false
+		d.respMu.Unlock()
+	}()
+
+	if _, err := d.port.Write([]byte(cmd + "\r\n")); err != nil {
+		return "", err
+	}
+
+	var lines []string
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case line := <-d.respCh:
+			if strings.TrimSpace(line) == strings.TrimSpace(cmd) {
+				continue // skip echo
+			}
+			lines = append(lines, line)
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "OK" || trimmed == "ERROR" ||
+				strings.HasPrefix(trimmed, "+CME ERROR") ||
+				strings.HasPrefix(trimmed, "+CMS ERROR") {
+				return strings.Join(lines, "\n"), nil
+			}
+		case <-timer.C:
+			res := strings.Join(lines, "\n")
+			if res == "" {
+				return "", fmt.Errorf("timeout waiting for %s", cmd)
+			}
+			return res, nil
+		}
+	}
+}
+
+func (d *serialDevice) sendPDUSubmit(tpduLen int, pduHex string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return fmt.Errorf("port closed")
+	}
+	for len(d.respCh) > 0 {
+		<-d.respCh
+	}
+	d.respMu.Lock()
+	d.inCmd = true
+	d.respMu.Unlock()
+	defer func() {
+		d.respMu.Lock()
+		d.inCmd = false
+		d.respMu.Unlock()
+	}()
+
+	cmd := fmt.Sprintf("AT+CMGS=%d\r", tpduLen)
+	if _, err := d.port.Write([]byte(cmd)); err != nil {
+		return err
+	}
+	time.Sleep(350 * time.Millisecond)
+	if _, err := d.port.Write(append([]byte(pduHex), 0x1A)); err != nil {
+		return err
+	}
+
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case line := <-d.respCh:
+			t := strings.TrimSpace(line)
+			if t == "OK" {
+				return nil
+			}
+			if t == "ERROR" || strings.HasPrefix(t, "+CMS ERROR") || strings.HasPrefix(t, "+CME ERROR") {
+				return fmt.Errorf("modem rejected SMS: %s", t)
+			}
+		case <-timer.C:
+			return fmt.Errorf("timeout waiting for SMS send confirmation")
+		}
+	}
+}
+
+// ---- Parsing helpers ----
+
+func cleanATLines(resp string) []string {
+	var out []string
+	for _, l := range strings.Split(resp, "\n") {
+		l = strings.TrimSpace(l)
+		if l != "" && l != "OK" && l != "ERROR" {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func extractDigits(s string, minLen, maxLen int) string {
+	re := regexp.MustCompile(fmt.Sprintf(`\d{%d,%d}`, minLen, maxLen))
+	return re.FindString(s)
+}
+
+func parseCSQ(resp string) (int, int) {
+	re := regexp.MustCompile(`\+CSQ:\s*(\d+)`)
+	m := re.FindStringSubmatch(resp)
+	if len(m) < 2 {
+		return 99, 0
+	}
+	csq, _ := strconv.Atoi(m[1])
+	if csq >= 99 || csq < 0 {
+		return 99, 0
+	}
+	pct := int(float64(csq) / 31.0 * 100.0)
+	if pct > 100 {
+		pct = 100
+	}
+	return csq, pct
+}
+
+func parseCOPS(resp string) string {
+	re := regexp.MustCompile(`"(\d{5,6})"`)
+	m := re.FindStringSubmatch(resp)
+	if len(m) >= 2 {
+		return m[1]
+	}
+	return ""
+}
+
+func parseCMGLIndex(line string) int {
+	re := regexp.MustCompile(`\+CMGL:\s*(\d+)`)
+	m := re.FindStringSubmatch(line)
+	if len(m) >= 2 {
+		n, err := strconv.Atoi(m[1])
+		if err == nil {
+			return n
+		}
+	}
+	return -1
+}
+
+func mockATResponse(sl model.Slot, cmd string) string {
+	up := strings.ToUpper(strings.TrimSpace(cmd))
+	switch {
+	case up == "AT":
+		return "OK"
+	case up == "ATI":
+		return fmt.Sprintf("M-SMS Virtual\r\n%s\r\n%s\r\nOK", sl.Model, sl.Firmware)
+	case up == "AT+CSQ":
+		return fmt.Sprintf("+CSQ: %d,99\r\nOK", sl.SignalCSQ)
+	case up == "AT+CPIN?":
+		return "+CPIN: READY\r\nOK"
+	case up == "AT+CIMI":
+		return fmt.Sprintf("%s\r\nOK", sl.IMSI)
+	case up == "AT+MCCID" || up == "AT+ICCID":
+		return fmt.Sprintf("+ICCID: %s\r\nOK", sl.ICCID)
+	case up == "AT+CIREG?":
+		if sl.IMSRegistered {
+			return "+CIREG: 1,1,15\r\nOK"
+		}
+		return "+CIREG: 1,0,0\r\nOK"
+	case up == "AT+CSIM=?":
+		return "OK"
+	case up == "AT#MSMS_INFO":
+		return "+MSMS: " + sl.BridgeInfo + "\r\nOK"
+	default:
+		return fmt.Sprintf("+VIRTUAL: simulated response for %s\r\nOK", cmd)
+	}
+}
