@@ -49,13 +49,14 @@ type vowifiWatch struct {
 }
 
 type serialDevice struct {
-	portPath  string
-	port      serial.Port
-	slotID    string
-	wasOnline bool
-	mu        sync.Mutex
-	closed    bool
-	cancel    context.CancelFunc
+	portPath   string
+	port       serial.Port
+	slotID     string
+	bridgeInfo string
+	wasOnline  bool
+	mu         sync.Mutex
+	closed     bool
+	cancel     context.CancelFunc
 
 	respMu   sync.Mutex
 	respCh   chan string
@@ -668,11 +669,29 @@ func (m *Manager) attachPort(parentCtx context.Context, portPath string) {
 
 	// Probe whether this serial port is an AT modem / M-SMS bridge
 	bridgeResp, _ := dev.execAT("AT#MSMS_INFO", 800*time.Millisecond)
+	if strings.Contains(bridgeResp, "+MSMS:") {
+		for _, line := range strings.Split(bridgeResp, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "+MSMS:") {
+				dev.bridgeInfo = strings.TrimSpace(strings.TrimPrefix(line, "+MSMS:"))
+			}
+		}
+	}
 	atResp, atErr := dev.execAT("AT", 1200*time.Millisecond)
-	if atErr != nil && !strings.Contains(bridgeResp, "+MSMS:") {
+	if atErr != nil && dev.bridgeInfo == "" {
 		// Not an AT modem or M-SMS bridge; release port cleanly
 		m.detachDevice(dev)
 		return
+	}
+	// If ESP32 bridge answered but ML307 modem is still cold-booting, wait up to ~4.5s before falling back to port-*
+	if !strings.Contains(atResp, "OK") && dev.bridgeInfo != "" {
+		for i := 0; i < 3; i++ {
+			time.Sleep(1500 * time.Millisecond)
+			if r, err := dev.execAT("AT", 1000*time.Millisecond); err == nil && strings.Contains(r, "OK") {
+				atResp = r
+				break
+			}
+		}
 	}
 
 	_, _ = dev.execAT("ATE0", 600*time.Millisecond)
@@ -747,8 +766,8 @@ func (m *Manager) deviceLoop(ctx context.Context, dev *serialDevice) {
 			return
 		}
 		sl, _ := m.store.GetSlot(dev.slotID)
-		bridgeInfo := ""
-		if sl != nil {
+		bridgeInfo := dev.bridgeInfo
+		if bridgeInfo == "" && sl != nil {
 			bridgeInfo = sl.BridgeInfo
 		}
 		atResp, _ := dev.execAT("AT", 1000*time.Millisecond)
@@ -837,6 +856,8 @@ func (m *Manager) pollDeviceStatus(dev *serialDevice, bridgeResp, atResp string)
 				slot.BridgeInfo = strings.TrimSpace(strings.TrimPrefix(line, "+MSMS:"))
 			}
 		}
+	} else if dev.bridgeInfo != "" {
+		slot.BridgeInfo = dev.bridgeInfo
 	}
 
 	if strings.Contains(atResp, "OK") {
@@ -1131,8 +1152,11 @@ func (m *Manager) HardReset(slotID string) (string, error) {
 	if sl.Virtual {
 		return "+MSMS: virtual_slot_restarted\r\nOK", nil
 	}
+	m.mu.RLock()
+	dev := m.bySlot[slotID]
+	m.mu.RUnlock()
 	cmd := "AT+CFUN=1,1"
-	if sl.BridgeInfo != "" {
+	if sl.BridgeInfo != "" || (dev != nil && dev.bridgeInfo != "") {
 		cmd = "AT#MSMS_HARD_RESET"
 	}
 	return m.ExecAT(slotID, cmd)
