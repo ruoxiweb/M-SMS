@@ -49,12 +49,13 @@ type vowifiWatch struct {
 }
 
 type serialDevice struct {
-	portPath string
-	port     serial.Port
-	slotID   string
-	mu       sync.Mutex
-	closed   bool
-	cancel   context.CancelFunc
+	portPath  string
+	port      serial.Port
+	slotID    string
+	wasOnline bool
+	mu        sync.Mutex
+	closed    bool
+	cancel    context.CancelFunc
 
 	respMu   sync.Mutex
 	respCh   chan string
@@ -678,6 +679,7 @@ func (m *Manager) attachPort(parentCtx context.Context, portPath string) {
 
 	slot := m.pollDeviceStatus(dev, bridgeResp, atResp)
 	dev.slotID = slot.ID
+	dev.wasOnline = (slot.Status == "online")
 
 	m.mu.Lock()
 	m.bySlot[slot.ID] = dev
@@ -690,22 +692,28 @@ func (m *Manager) attachPort(parentCtx context.Context, portPath string) {
 
 	// Configure SMS PDU mode + URC if SIM ready
 	if slot.Status == "online" {
-		_, _ = dev.execAT("AT+CMGF=0", 800*time.Millisecond)
-		_, _ = dev.execAT("AT+CNMI=2,1,0,0,0", 800*time.Millisecond)
-		m.syncStoredSMS(dev, slot)
-		go m.notifyDeviceStatus(slot, true)
-
-		// Auto-connect VoWiFi when slot has AutoRadioSwitch enabled
-		if slot.VoWiFi.Enabled && slot.VoWiFi.AutoRadioSwitch && (slot.Mode == "vowifi" || slot.Mode == "dual") {
-			go func(id string) {
-				time.Sleep(2 * time.Second)
-				_ = m.ConnectVoWiFi(id)
-			}(slot.ID)
-		}
+		m.onHardwareSlotOnline(dev, slot)
 	}
 
 	// Start per-device URC & periodic status polling loop
 	go m.deviceLoop(devCtx, dev)
+}
+
+func (m *Manager) onHardwareSlotOnline(dev *serialDevice, slot model.Slot) {
+	_, _ = dev.execAT("AT+CMGF=0", 800*time.Millisecond)
+	_, _ = dev.execAT("AT+CNMI=2,1,0,0,0", 800*time.Millisecond)
+	m.syncStoredSMS(dev, slot)
+	go m.notifyDeviceStatus(slot, true)
+
+	// Auto-connect VoWiFi when slot has AutoRadioSwitch enabled
+	if slot.VoWiFi.Enabled && slot.VoWiFi.AutoRadioSwitch &&
+		(slot.Mode == "vowifi" || slot.Mode == "dual") &&
+		slot.VoWiFi.IMSState != "registered" && slot.VoWiFi.IMSState != "authenticating" {
+		go func(id string) {
+			time.Sleep(2 * time.Second)
+			_ = m.ConnectVoWiFi(id)
+		}(slot.ID)
+	}
 }
 
 func (m *Manager) detachDevice(dev *serialDevice) {
@@ -725,6 +733,50 @@ func (m *Manager) deviceLoop(ctx context.Context, dev *serialDevice) {
 	smsTicker := time.NewTicker(25 * time.Second)
 	defer statusTicker.Stop()
 	defer smsTicker.Stop()
+
+	// Fast boot poll: ESP32 bridge answers immediately while ML307 modem needs ~3-4s to cold boot
+	var bootTimer <-chan time.Time
+	if !dev.wasOnline {
+		t := time.NewTimer(4 * time.Second)
+		defer t.Stop()
+		bootTimer = t.C
+	}
+
+	pollNow := func() {
+		if dev.closed {
+			return
+		}
+		sl, _ := m.store.GetSlot(dev.slotID)
+		bridgeInfo := ""
+		if sl != nil {
+			bridgeInfo = sl.BridgeInfo
+		}
+		atResp, _ := dev.execAT("AT", 1000*time.Millisecond)
+		updated := m.pollDeviceStatus(dev, bridgeInfo, atResp)
+		if updated.ID != dev.slotID && updated.ICCID != "" {
+			oldID := dev.slotID
+			m.mu.Lock()
+			delete(m.bySlot, oldID)
+			dev.slotID = updated.ID
+			m.bySlot[updated.ID] = dev
+			m.mu.Unlock()
+			if strings.HasPrefix(oldID, "port-") {
+				_ = m.store.DeleteSlot(oldID)
+				m.emit(model.Event{Type: "slot_deleted", Payload: map[string]string{"id": oldID}, Timestamp: time.Now()})
+			}
+		}
+		_ = m.store.UpsertSlot(updated)
+		m.emit(model.Event{Type: "slot_update", Payload: updated, Timestamp: time.Now()})
+
+		isOnlineNow := updated.Status == "online"
+		if !dev.wasOnline && isOnlineNow {
+			dev.wasOnline = true
+			m.onHardwareSlotOnline(dev, updated)
+		} else if dev.wasOnline && !isOnlineNow {
+			dev.wasOnline = false
+			go m.notifyDeviceStatus(updated, false)
+		}
+	}
 
 	expectCMTPDU := false
 	for {
@@ -754,27 +806,11 @@ func (m *Manager) deviceLoop(ctx context.Context, dev *serialDevice) {
 					m.syncStoredSMS(dev, *sl)
 				}
 			}
+		case <-bootTimer:
+			bootTimer = nil
+			pollNow()
 		case <-statusTicker.C:
-			if dev.closed {
-				return
-			}
-			sl, _ := m.store.GetSlot(dev.slotID)
-			bridgeInfo := ""
-			if sl != nil {
-				bridgeInfo = sl.BridgeInfo
-			}
-			atResp, _ := dev.execAT("AT", 1000*time.Millisecond)
-			updated := m.pollDeviceStatus(dev, bridgeInfo, atResp)
-			if updated.ID != dev.slotID && updated.ICCID != "" {
-				// SIM inserted after boot
-				m.mu.Lock()
-				delete(m.bySlot, dev.slotID)
-				dev.slotID = updated.ID
-				m.bySlot[dev.slotID] = dev
-				m.mu.Unlock()
-			}
-			_ = m.store.UpsertSlot(updated)
-			m.emit(model.Event{Type: "slot_update", Payload: updated, Timestamp: time.Now()})
+			pollNow()
 		case <-smsTicker.C:
 			if dev.closed {
 				return

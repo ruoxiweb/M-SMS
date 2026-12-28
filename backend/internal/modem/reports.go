@@ -162,6 +162,11 @@ func (m *Manager) notifyDeviceStatus(sl model.Slot, online bool) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	m.emit(model.Event{
+		Type:      "system_notice",
+		Payload:   map[string]string{"event": eventType, "title": title, "body": sb.String()},
+		Timestamp: time.Now(),
+	})
 	_, _ = m.dispatchSystemNotice(ctx, sl.ID, eventType, title, sb.String())
 }
 
@@ -193,6 +198,11 @@ func (m *Manager) notifyVoWiFiFallback(sl model.Slot, reason string) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	m.emit(model.Event{
+		Type:      "system_notice",
+		Payload:   map[string]string{"event": "vowifi.fallback", "title": title, "body": sb.String()},
+		Timestamp: time.Now(),
+	})
 	_, _ = m.dispatchSystemNotice(ctx, sl.ID, "vowifi.fallback", title, sb.String())
 }
 

@@ -528,9 +528,25 @@ final class AppStore: ObservableObject {
                 let dir = payload["dir"] == "tx" ? "tx" : "rx"
                 appendConsole(slotId: sid, dir: dir, text: line)
             }
+        case "system_notice":
+            if let payload = obj["payload"] as? [String: String],
+               let title = payload["title"] {
+                let body = payload["body"] ?? ""
+                deliverGenericNotification(title: title, body: body)
+                notify(title)
+            }
         default:
             break
         }
+    }
+
+    private func deliverGenericNotification(title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: "msms-notice-\(UUID().uuidString)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
     }
 
     // MARK: - Native macOS Notifications with 1-Click Copy OTP Action
