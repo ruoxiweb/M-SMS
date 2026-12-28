@@ -107,6 +107,16 @@ If an overseas SIM (or physical eSIM card like BeeSIM / 9eSIM / 5ber) only needs
    ```
 4. Launch **M-SMS**. Closing the main window keeps it running in the top Menu Bar.
 
+### Windows (Single Executable, Zero Dependencies)
+
+Download `msms-windows-amd64.exe` (or `msms-windows-arm64.exe`) from [Releases](https://github.com/ruoxiweb/M-SMS/releases):
+
+- Double-click `msms-windows-amd64.exe` — it starts the gateway, auto-discovers `COM*` 4G modems and native Windows PC/SC smart card readers (`winscard.dll`), and automatically opens `http://127.0.0.1:8787` in your browser.
+- For headless/background mode without opening a browser:
+  ```powershell
+  .\msms-windows-amd64.exe --addr 0.0.0.0:8787 --db .\msms.db --open=false
+  ```
+
 ### Headless Server (Linux / Raspberry Pi / macOS CLI)
 
 Download `msms-linux-amd64` or `msms-linux-arm64` from [Releases](https://github.com/ruoxiweb/M-SMS/releases):
@@ -151,7 +161,7 @@ chmod +x scripts/build-macos-dmg.sh
 - [x] Pure-userspace Software VoWiFi verified on real T-Mobile US / BeeSIM (IPv6 dual-stack IKEv2/ESP + inner 3GPP `sec-agree` IPsec + userspace SIP/TCP + stale-contact cleanup + MSISDN auto-fill)
 - [x] Smart overseas VoWiFi ↔ cellular failover (auto `AT+CFUN=4` on VoWiFi OK; 3 retries → SMS-only no-data cellular roaming fallback)
 - [x] Multi-channel forwarding (Telegram, Feishu, WeCom, DingTalk, Bark, Webhook) + scheduled daily online status reports & device online/offline alerts
-- [x] Native SwiftUI macOS app (Menu Bar + Notifications) & headless Linux binaries
+- [x] Native SwiftUI macOS app (Menu Bar + Notifications), single-binary Windows (`winscard.dll` PC/SC + auto-open Web UI), & headless Linux binaries
 - [x] Open-source ESP32-C3 + ML307 transparent USB-UART bridge firmware
 
 ### Planned
@@ -159,7 +169,7 @@ chmod +x scripts/build-macos-dmg.sh
 - [ ] **More Forwarding Channels**: Email (SMTP), Slack, Pushover, Gotify, and custom message templates
 - [ ] **eSIM & SIM Management**: `lpac` integration for removable eSIM cards (BeeSIM / 9eSIM / 5ber) and USSD queries
 - [ ] **VoWiFi Improvements**: More verified carrier presets, outgoing VoWiFi MO-SMS, and incoming call alerts
-- [ ] **Cross-Platform & Packaging**: Official Homebrew Cask tap, Docker image (NAS / Raspberry Pi), and Linux `pcscd` / Windows PC/SC support
+- [ ] **Cross-Platform & Packaging**: Official Homebrew Cask tap, Docker image (NAS / Raspberry Pi), Windows system tray mode, and Linux `pcscd` support
 - [ ] **UI & Security**: Conversation thread view, SMS export/backup, and optional Web UI login for LAN/remote access
 
 ---

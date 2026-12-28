@@ -107,6 +107,16 @@
    ```
 4. 启动 **M-SMS**；关闭主窗口后程序会继续在顶部菜单栏静默运行，保证 24 小时短信转发。
 
+### Windows 单文件版（免安装、零依赖）
+
+前往 [Releases](https://github.com/ruoxiweb/M-SMS/releases) 下载 `msms-windows-amd64.exe`（或 `msms-windows-arm64.exe`）：
+
+- 直接双击运行 `msms-windows-amd64.exe`：自动识别所有 `COM*` 串口 4G 模组与 Windows 原生 PC/SC 智能卡读卡器（`winscard.dll`），并自动在浏览器打开 `http://127.0.0.1:8787` 管理台。
+- 若作为后台服务运行（不自动弹浏览器、允许局域网访问）：
+  ```powershell
+  .\msms-windows-amd64.exe --addr 0.0.0.0:8787 --db .\msms.db --open=false
+  ```
+
 ### Linux / 树莓派 / NAS 无头模式
 
 在 [Releases](https://github.com/ruoxiweb/M-SMS/releases) 下载 `msms-linux-amd64` 或 `msms-linux-arm64`：
@@ -151,7 +161,7 @@ chmod +x scripts/build-macos-dmg.sh
 - [x] 纯用户态软件 VoWiFi 实网验证通过（IPv6 双栈 IKEv2/ESP + 内层 3GPP `sec-agree` IPsec + 用户态 SIP/TCP + 残留绑定自动清理 + 号码自动回填）
 - [x] 海外卡智能蜂窝切换（VoWiFi 正常自动 `AT+CFUN=4` 关蜂窝；异常重试 3 次失败后恢复无数据蜂窝漫游兜底）
 - [x] 多渠道转发（Telegram、飞书、企业微信、钉钉、Bark、Webhook）+ 定时每日在网状态报告 & 设备上线/离线推送
-- [x] 原生 SwiftUI macOS 应用（菜单栏弹窗 + 系统通知）与 Linux 无头单文件服务端
+- [x] 原生 SwiftUI macOS 应用（菜单栏弹窗 + 系统通知）、Windows 单文件版（原生 `winscard.dll` PC/SC + 自动打开 Web UI）与 Linux 无头服务端
 - [x] 开源 ESP32-C3 + ML307 纯净透传固件
 
 ### 未来计划
@@ -159,7 +169,7 @@ chmod +x scripts/build-macos-dmg.sh
 - [ ] **更多转发渠道**：邮件（SMTP）、Slack、Pushover、Gotify 与自定义转发模板
 - [ ] **eSIM 与 SIM 工具**：集成 `lpac` 管理实体 eSIM 卡（BeeSIM / 9eSIM / 5ber），支持 USSD 查余额/流量
 - [ ] **VoWiFi 增强**：扩充更多海外运营商预设、支持 VoWiFi 主动发短信与来电提醒转发
-- [ ] **跨平台与分发**：官方 Homebrew Cask 源、Docker 镜像（NAS / 树莓派）、Linux `pcscd` 与 Windows PC/SC 支持
+- [ ] **跨平台与分发**：官方 Homebrew Cask 源、Docker 镜像（NAS / 树莓派）、Windows 系统托盘模式与 Linux `pcscd` 支持
 - [ ] **交互与安全**：联系人对话视图、短信导出/备份、远程 Web UI 访问鉴权
 
 ---

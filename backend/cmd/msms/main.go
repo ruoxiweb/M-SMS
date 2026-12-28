@@ -6,7 +6,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
+	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -19,6 +22,7 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:8787", "HTTP listen address")
 	dbPath := flag.String("db", "msms.db", "SQLite database path")
 	demo := flag.Bool("demo", false, "Seed demo 4G + overseas VoWiFi virtual slots if database is empty")
+	openBrowser := flag.Bool("open", runtime.GOOS == "windows", "Automatically open Web UI in default browser on startup")
 	flag.Parse()
 
 	st, err := store.Open(*dbPath)
@@ -52,7 +56,14 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("[msms] M-SMS v0.2.0 (4G + Userspace VoWiFi + PC/SC) listening on http://%s", *addr)
+		log.Printf("[msms] M-SMS v0.3.0 (4G + Userspace VoWiFi + PC/SC) listening on http://%s", *addr)
+		if *openBrowser {
+			go func(listen string) {
+				time.Sleep(600 * time.Millisecond)
+				url := browserURL(listen)
+				openDefaultBrowser(url)
+			}(*addr)
+		}
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("[msms] server error: %v", err)
 		}
@@ -66,4 +77,27 @@ func main() {
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutCancel()
 	_ = httpServer.Shutdown(shutCtx)
+}
+
+func browserURL(addr string) string {
+	if strings.HasPrefix(addr, ":") {
+		return "http://127.0.0.1" + addr
+	}
+	if strings.HasPrefix(addr, "0.0.0.0:") {
+		return "http://127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
+	}
+	return "http://" + addr
+}
+
+func openDefaultBrowser(url string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+	case "darwin":
+		cmd = exec.Command("open", url)
+	default:
+		cmd = exec.Command("xdg-open", url)
+	}
+	_ = cmd.Start()
 }
