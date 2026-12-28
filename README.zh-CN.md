@@ -18,8 +18,9 @@
 
 - **1～N 卡即插即用**：通过有源 USB Hub 混插多个 4G 模组和 USB 智能卡读卡器，自动识别并按 SIM 卡 **ICCID** 持久绑定配置（换 USB 口或重启不丢配置）。
 - **4G VoLTE 短信引擎**：基于标准 3GPP AT 协议，支持中英文 PDU 编解码（UCS2 / GSM-7）、多段长短信 UDH 自动拼接、验证码自动提取与主动发短信。
-- **纯用户态软件 Wi-Fi Calling（VoWiFi）**：**无需 root、无需 Linux 虚拟机**——EAP-AKA / EAP-AKA'（经 `AT+CSIM` 或 macOS 原生 `PCSC.framework`）→ 单卡独立 SOCKS5 UDP 代理 → IKEv2/IPsec ePDG 隧道 → 用户态 ESP → IMS SIP `REGISTER` 与 `SIP MESSAGE`（`3GPP RP-DATA` / `RP-ACK`）。
-- **多渠道转发**：支持 Telegram、飞书、企业微信、钉钉、Bark 与自定义 Webhook，可按卡槽与关键词分流。
+- **纯用户态软件 Wi-Fi Calling（VoWiFi）**：已通过 **美国 T-Mobile（`310-240`）/ BeeSIM** 纯 VoWiFi 实网验证（全程 `AT+CFUN=4` 关闭蜂窝射频，**无需 root、无需 TUN/VPN、无需 Linux 虚拟机**）——EAP-AKA / EAP-AKA'（经 `AT+CSIM` / `AT+CCHO` 或 macOS 原生 `PCSC.framework`）→ 单卡独立 SOCKS5 UDP 代理 → IPv4/IPv6 双栈 IKEv2/IPsec ePDG 隧道 → 外层 ESP → **内层 3GPP TS 33.203 `sec-agree`（`ipsec-3gpp` AES-CBC + HMAC-SHA-1-96）+ 纯用户态 SIP/TCP** → IMS `REGISTER`、自动清理残留旧绑定、自动回填本机号码（`P-Associated-URI`）与 `SIP MESSAGE`（`3GPP RP-DATA` + 6 字节 `RP-ACK`）。
+- **国外卡智能蜂窝 / VoWiFi 切换**：支持蜂窝漫游与 Wi-Fi Calling 的海外卡在 VoWiFi 注册成功后自动下发 `AT+CFUN=4` 关闭蜂窝射频；检测到 VoWiFi 异常时自动重连最多 3 次，若依然失败则自动**关闭移动数据连接并恢复纯短信蜂窝漫游兜底**。
+- **多渠道转发与状态报告**：支持 Telegram、飞书、企业微信、钉钉、Bark 与自定义 Webhook，可按卡槽与关键词分流，并内置**每日定时在网状态报告**、**设备已连接 / 已离线即时报告**与 VoWiFi 异常兜底告警。
 - **原生 macOS 应用 + 无头服务端**：纯 SwiftUI 编写的 macOS `.app`（约 12 MB，零 WebView 开销），带菜单栏弹窗、一键复制验证码、系统通知与开机自启；同时提供内嵌 React Web UI 的单文件无头服务端，可直接运行在 Linux / 树莓派 / NAS。
 - **开源 ESP32-C3 透传固件**：仓库自带 [`firmware/esp32c3-ml307-bridge`](firmware/esp32c3-ml307-bridge)，可将市售 ESP32-C3 + ML307 板子改造成零噪音、macOS 原生免驱的纯净 4G AT 模组。
 
@@ -98,7 +99,7 @@
 
 ### macOS 桌面应用（推荐）
 
-1. 前往 [Releases](https://github.com/ruoxiweb/M-SMS/releases) 下载 `M-SMS-v0.2.0-darwin-arm64.dmg`（Apple Silicon）或 `M-SMS-v0.2.0-darwin-x86_64.dmg`（Intel）。
+1. 前往 [Releases](https://github.com/ruoxiweb/M-SMS/releases) 下载 `M-SMS-v0.3.0-darwin-arm64.dmg`（Apple Silicon）或 `M-SMS-v0.3.0-darwin-x86_64.dmg`（Intel）。
 2. 将 **M-SMS.app** 拖入 **应用程序（Applications）**。
 3. 开源版本采用本地 Ad-hoc 签名，首次打开若提示无法验证开发者，执行一次以下命令即可：
    ```bash
@@ -136,19 +137,20 @@ esptool --chip esp32c3 --port /dev/cu.usbmodem14101 --baud 921600 \
 ```bash
 chmod +x scripts/build-macos-dmg.sh
 ./scripts/build-macos-dmg.sh
-# 生成 dist/M-SMS.app 和 dist/M-SMS-v0.2.0-darwin-arm64.dmg
+# 生成 dist/M-SMS.app 和 dist/M-SMS-v0.3.0-darwin-arm64.dmg
 ```
 
 ---
 
 ## 路线图
 
-### 已实现（`v0.2`）
+### 已实现（`v0.3`）
 
 - [x] 1～N 个 USB 4G 模组与 macOS PC/SC 读卡器热插拔自动识别，按 ICCID 持久绑定
 - [x] 4G VoLTE 短信引擎（UCS2 / GSM-7 PDU 编解码、长短信拼接、验证码提取、主动发短信）
-- [x] 纯用户态软件 VoWiFi（EAP-AKA / AKA'、单卡 SOCKS5 UDP 代理、IKEv2/ESP、IMS 短信）
-- [x] 多渠道转发（Telegram、飞书、企业微信、钉钉、Bark、Webhook）
+- [x] 纯用户态软件 VoWiFi 实网验证通过（IPv6 双栈 IKEv2/ESP + 内层 3GPP `sec-agree` IPsec + 用户态 SIP/TCP + 残留绑定自动清理 + 号码自动回填）
+- [x] 海外卡智能蜂窝切换（VoWiFi 正常自动 `AT+CFUN=4` 关蜂窝；异常重试 3 次失败后恢复无数据蜂窝漫游兜底）
+- [x] 多渠道转发（Telegram、飞书、企业微信、钉钉、Bark、Webhook）+ 定时每日在网状态报告 & 设备上线/离线推送
 - [x] 原生 SwiftUI macOS 应用（菜单栏弹窗 + 系统通知）与 Linux 无头单文件服务端
 - [x] 开源 ESP32-C3 + ML307 纯净透传固件
 
@@ -156,9 +158,20 @@ chmod +x scripts/build-macos-dmg.sh
 
 - [ ] **更多转发渠道**：邮件（SMTP）、Slack、Pushover、Gotify 与自定义转发模板
 - [ ] **eSIM 与 SIM 工具**：集成 `lpac` 管理实体 eSIM 卡（BeeSIM / 9eSIM / 5ber），支持 USSD 查余额/流量
-- [ ] **VoWiFi 增强**：扩充更多海外运营商预设、优化 ePDG 保活与断线重连、支持来电提醒转发
+- [ ] **VoWiFi 增强**：扩充更多海外运营商预设、支持 VoWiFi 主动发短信与来电提醒转发
 - [ ] **跨平台与分发**：官方 Homebrew Cask 源、Docker 镜像（NAS / 树莓派）、Linux `pcscd` 与 Windows PC/SC 支持
 - [ ] **交互与安全**：联系人对话视图、短信导出/备份、远程 Web UI 访问鉴权
+
+---
+
+## 参考与致谢开源项目
+
+M-SMS 的纯用户态 VoWiFi / IMS 协议栈实现参考并受益于以下优秀开源项目，特此致谢：
+
+- **[GoodBoyboy666/OpenVoWiFi](https://github.com/GoodBoyboy666/OpenVoWiFi)**（MIT）— 纯用户态 ESP 隧道、RFC 3329 `ipsec-3gpp`（`sec-agree`）内层传输模式 IPsec 以及轻量用户态 SIP/TCP 架构思路。
+- **[damonto/ims-go](https://github.com/damonto/ims-go)** — 完整的 Go 语言 3GPP IMS / VoWiFi 协议与运营商注册行为参考。
+- **[pagecat/vowifi_gateway](https://github.com/pagecat/vowifi_gateway)** — 美国 T-Mobile VoWiFi 短信收发及 6 字节 `RP-ACK`（`SMS-DELIVER-REPORT`）回包路由参考。
+- **[selvakn/gsm-sip-bridge](https://github.com/selvakn/gsm-sip-bridge)** — 3GPP TS 33.203 `sec-agree` 与 IMS SIP 协议参考。
 
 ---
 

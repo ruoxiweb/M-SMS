@@ -225,9 +225,11 @@ private struct SlotCard: View {
                 }
                 if slot.isVoWiFiMode {
                     BadgePill(
-                        icon: "wifi",
-                        text: vowifiStatusLabel(slot.vowifi.imsState),
-                        tint: slot.vowifi.imsState == "registered" ? .green : (slot.vowifi.imsState == "error" ? .red : .cyan)
+                        icon: slot.vowifi.cellularFallback ? "exclamationmark.triangle.fill" : "wifi",
+                        text: vowifiStatusLabel(slot.vowifi),
+                        tint: slot.vowifi.imsState == "registered"
+                            ? .green
+                            : (slot.vowifi.cellularFallback ? .orange : (slot.vowifi.imsState == "error" ? .red : .cyan))
                     )
                 }
             }
@@ -314,13 +316,21 @@ private struct SlotCard: View {
         .glassCard(cornerRadius: 16, highlighted: slot.isOnline)
     }
 
-    private func vowifiStatusLabel(_ st: String) -> String {
-        switch st {
-        case "registered": return "VoWiFi · IMS 就绪"
-        case "authenticating": return "EAP-AKA 握手中"
-        case "tunnel_up": return "ePDG 已通"
-        case "error": return "VoWiFi 失败"
-        default: return "VoWiFi 未连"
+    private func vowifiStatusLabel(_ vw: VoWiFiConfig) -> String {
+        if vw.cellularFallback {
+            return "蜂窝漫游兜底 (无数据)"
+        }
+        switch vw.imsState {
+        case "registered":
+            return vw.autoRadioSwitch ? "VoWiFi · 蜂窝已关" : "VoWiFi · IMS 就绪"
+        case "authenticating":
+            return vw.retryCount > 0 ? "VoWiFi 重试中 (\(vw.retryCount)/3)" : "EAP-AKA 握手中"
+        case "tunnel_up":
+            return "ePDG 已通"
+        case "error":
+            return vw.retryCount > 0 ? "VoWiFi 重试 \(vw.retryCount)/3" : "VoWiFi 失败"
+        default:
+            return "VoWiFi 未连"
         }
     }
 }
@@ -374,6 +384,7 @@ private struct SlotConfigSheet: View {
     @State private var presetId: String
     @State private var epdgHost: String
     @State private var proxyURL: String
+    @State private var autoRadioSwitch: Bool
 
     @State private var simInfo: SIMIdentity?
     @State private var probeResult: ProbeResult?
@@ -389,6 +400,7 @@ private struct SlotConfigSheet: View {
         _presetId = State(initialValue: slot.vowifi.carrierPreset)
         _epdgHost = State(initialValue: slot.vowifi.epdgHost)
         _proxyURL = State(initialValue: slot.vowifi.proxyURL)
+        _autoRadioSwitch = State(initialValue: slot.vowifi.autoRadioSwitch)
     }
 
     var body: some View {
@@ -423,6 +435,11 @@ private struct SlotConfigSheet: View {
                             .font(.system(.body, design: .monospaced))
                         TextField("独立代理 (socks5://127.0.0.1:7890)", text: $proxyURL)
                             .font(.system(.body, design: .monospaced))
+
+                        Toggle("智能蜂窝切换（VoWiFi 正常自动关蜂窝，异常重试 3 次恢复漫游 · 禁数据）", isOn: $autoRadioSwitch)
+                        Text("适用于支持蜂窝漫游与 Wi-Fi Calling 的海外卡：VoWiFi 注册成功后自动下发 AT+CFUN=4 关闭蜂窝避免漫游冲突；若异常且连续重连 3 次仍失败，自动关闭移动数据上下文并恢复纯短信蜂窝漫游兜底。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
 
                         HStack {
                             Button(busySim ? "读取中..." : "APDU 读取 SIM/ISIM 身份") {
@@ -494,6 +511,7 @@ private struct SlotConfigSheet: View {
                     vw.carrierPreset = presetId
                     vw.epdgHost = epdgHost.trimmingCharacters(in: .whitespaces)
                     vw.proxyURL = proxyURL.trimmingCharacters(in: .whitespaces)
+                    vw.autoRadioSwitch = autoRadioSwitch
                     Task {
                         if await store.updateSlot(
                             id: slot.id,
@@ -512,6 +530,6 @@ private struct SlotConfigSheet: View {
             }
             .padding(14)
         }
-        .frame(width: 520, height: 500)
+        .frame(width: 540, height: 560)
     }
 }

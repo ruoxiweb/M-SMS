@@ -18,8 +18,9 @@
 
 - **1 to N SIM Slots, Plug-and-Play**: Auto-discovers USB 4G modems and USB PC/SC smart card readers over a powered USB Hub, persistently bound by SIM ICCID (port numbers can change without losing config).
 - **4G VoLTE SMS Engine**: Standard 3GPP AT protocol with full PDU decoding (UCS2 Chinese, GSM-7, multipart UDH reassembly), automatic OTP extraction, and outgoing SMS.
-- **Userspace Software Wi-Fi Calling (VoWiFi)**: Runs **without root or a Linux VM** — EAP-AKA / EAP-AKA' (via `AT+CSIM` or native macOS `PCSC.framework`) → per-SIM SOCKS5 UDP proxy → IKEv2/IPsec ePDG → userspace ESP → IMS SIP `REGISTER` & `SIP MESSAGE` (`3GPP RP-DATA` / `RP-ACK`).
-- **Multi-Channel Forwarding**: Telegram, Feishu, WeCom, DingTalk, Bark, and custom Webhooks with per-SIM and keyword routing rules.
+- **Userspace Software Wi-Fi Calling (VoWiFi)**: Verified live on **T-Mobile US (`310-240`) / BeeSIM** with cellular RF completely off (`AT+CFUN=4`), running **without root, TUN/VPN, or a Linux VM** — EAP-AKA / EAP-AKA' (via `AT+CSIM` / `AT+CCHO` or native macOS `PCSC.framework`) → per-SIM SOCKS5 UDP proxy → dual-stack IPv4/IPv6 IKEv2/IPsec ePDG → outer ESP → **inner 3GPP TS 33.203 `sec-agree` (`ipsec-3gpp` AES-CBC + HMAC-SHA-1-96) + userspace SIP/TCP** → IMS `REGISTER`, stale-binding auto-cleanup, MSISDN auto-fill (`P-Associated-URI`), and `SIP MESSAGE` (`3GPP RP-DATA` + 6-byte `RP-ACK`).
+- **Smart VoWiFi ↔ Cellular Radio Failover**: For overseas SIMs supporting both roaming and VoWiFi, automatically disables cellular RF (`AT+CFUN=4`) once VoWiFi registers, retries up to 3 times on tunnel drops, and falls back to **SMS-only cellular roaming (mobile data disabled)** if all 3 retries fail.
+- **Multi-Channel Forwarding & Status Reports**: Telegram, Feishu, WeCom, DingTalk, Bark, and custom Webhooks with per-SIM/keyword routing, **scheduled daily online status reports**, **device connected/disconnected alerts**, and VoWiFi failover alerts.
 - **Native macOS App + Headless Server**: Pure SwiftUI macOS `.app` (~12 MB, zero WebView overhead) with Menu Bar popover, 1-click Copy OTP, native notifications, and Launch at Login. Also ships a single-binary headless server with embedded React Web UI for Linux / Raspberry Pi / NAS.
 - **Open-Source ESP32-C3 Bridge Firmware**: Included in [`firmware/esp32c3-ml307-bridge`](firmware/esp32c3-ml307-bridge) to turn ESP32-C3 + ML307 boards into silent, driverless macOS USB AT modems.
 
@@ -98,7 +99,7 @@ If an overseas SIM (or physical eSIM card like BeeSIM / 9eSIM / 5ber) only needs
 
 ### macOS App (Recommended)
 
-1. Download `M-SMS-v0.2.0-darwin-arm64.dmg` (Apple Silicon) or `M-SMS-v0.2.0-darwin-x86_64.dmg` (Intel) from [Releases](https://github.com/ruoxiweb/M-SMS/releases).
+1. Download `M-SMS-v0.3.0-darwin-arm64.dmg` (Apple Silicon) or `M-SMS-v0.3.0-darwin-x86_64.dmg` (Intel) from [Releases](https://github.com/ruoxiweb/M-SMS/releases).
 2. Drag **M-SMS.app** into **Applications**.
 3. Since releases are ad-hoc signed, clear Gatekeeper quarantine once if macOS prompts on first launch:
    ```bash
@@ -136,19 +137,20 @@ See [`firmware/esp32c3-ml307-bridge/README.md`](firmware/esp32c3-ml307-bridge/RE
 ```bash
 chmod +x scripts/build-macos-dmg.sh
 ./scripts/build-macos-dmg.sh
-# Outputs dist/M-SMS.app and dist/M-SMS-v0.2.0-darwin-arm64.dmg
+# Outputs dist/M-SMS.app and dist/M-SMS-v0.3.0-darwin-arm64.dmg
 ```
 
 ---
 
 ## Roadmap
 
-### Shipped (`v0.2`)
+### Shipped (`v0.3`)
 
 - [x] Auto-discovery for 1–N USB 4G modems & macOS PC/SC readers, bound by ICCID
 - [x] 4G VoLTE SMS engine (UCS2 / GSM-7 PDU, multipart reassembly, OTP extraction, outgoing SMS)
-- [x] Pure-userspace Software VoWiFi (EAP-AKA / AKA', per-SIM SOCKS5 UDP proxy, IKEv2/ESP, IMS SMS)
-- [x] Multi-channel forwarding (Telegram, Feishu, WeCom, DingTalk, Bark, Webhook)
+- [x] Pure-userspace Software VoWiFi verified on real T-Mobile US / BeeSIM (IPv6 dual-stack IKEv2/ESP + inner 3GPP `sec-agree` IPsec + userspace SIP/TCP + stale-contact cleanup + MSISDN auto-fill)
+- [x] Smart overseas VoWiFi ↔ cellular failover (auto `AT+CFUN=4` on VoWiFi OK; 3 retries → SMS-only no-data cellular roaming fallback)
+- [x] Multi-channel forwarding (Telegram, Feishu, WeCom, DingTalk, Bark, Webhook) + scheduled daily online status reports & device online/offline alerts
 - [x] Native SwiftUI macOS app (Menu Bar + Notifications) & headless Linux binaries
 - [x] Open-source ESP32-C3 + ML307 transparent USB-UART bridge firmware
 
@@ -156,9 +158,20 @@ chmod +x scripts/build-macos-dmg.sh
 
 - [ ] **More Forwarding Channels**: Email (SMTP), Slack, Pushover, Gotify, and custom message templates
 - [ ] **eSIM & SIM Management**: `lpac` integration for removable eSIM cards (BeeSIM / 9eSIM / 5ber) and USSD queries
-- [ ] **VoWiFi Improvements**: More verified carrier presets, smarter ePDG keep-alive/reconnect, and incoming call notifications
+- [ ] **VoWiFi Improvements**: More verified carrier presets, outgoing VoWiFi MO-SMS, and incoming call alerts
 - [ ] **Cross-Platform & Packaging**: Official Homebrew Cask tap, Docker image (NAS / Raspberry Pi), and Linux `pcscd` / Windows PC/SC support
 - [ ] **UI & Security**: Conversation thread view, SMS export/backup, and optional Web UI login for LAN/remote access
+
+---
+
+## References & Acknowledgments
+
+M-SMS's userspace VoWiFi / IMS implementation learned from and was inspired by the following open-source projects:
+
+- **[GoodBoyboy666/OpenVoWiFi](https://github.com/GoodBoyboy666/OpenVoWiFi)** (MIT) — Pure-userspace ESP tunnel, RFC 3329 `ipsec-3gpp` (`sec-agree`) inner transport-mode IPsec, and lightweight userspace SIP/TCP architecture.
+- **[damonto/ims-go](https://github.com/damonto/ims-go)** — Comprehensive Go 3GPP IMS / VoWiFi protocol reference (registration, `reginfo` subscription, carrier IMS behaviors).
+- **[pagecat/vowifi_gateway](https://github.com/pagecat/vowifi_gateway)** — T-Mobile US VoWiFi SMS-over-IP reference and 6-byte `RP-ACK` (`SMS-DELIVER-REPORT`) routing details.
+- **[selvakn/gsm-sip-bridge](https://github.com/selvakn/gsm-sip-bridge)** — 3GPP TS 33.203 `sec-agree` & IMS SIP reference.
 
 ---
 

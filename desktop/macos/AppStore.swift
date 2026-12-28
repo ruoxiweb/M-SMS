@@ -9,6 +9,7 @@ final class AppStore: ObservableObject {
     @Published var messages: [SMSMessage] = []
     @Published var forwarders: [Forwarder] = []
     @Published var forwardLogs: [ForwardLog] = []
+    @Published var reportConfig = ReportConfig()
     @Published var presets: [CarrierPreset] = []
     @Published var pcsc = PCSCStatus(available: false, readers: [], error: nil)
 
@@ -44,6 +45,7 @@ final class AppStore: ObservableObject {
     var totalUnread: Int { slots.reduce(0) { $0 + $1.unreadCount } }
     var onlineCount: Int { slots.filter(\.isOnline).count }
     var vowifiCount: Int { slots.filter(\.isVoWiFiMode).count }
+    var vowifiRegisteredCount: Int { slots.filter { $0.vowifi.imsState == "registered" }.count }
 
     var filteredMessages: [SMSMessage] {
         messages.filter { m in
@@ -228,7 +230,43 @@ final class AppStore: ObservableObject {
             group.addTask { await self.loadSlots() }
             group.addTask { await self.loadMessages() }
             group.addTask { await self.loadForwarding() }
+            group.addTask { await self.loadReportConfig() }
             group.addTask { await self.loadPresetsAndPCSC() }
+        }
+    }
+
+    func loadReportConfig() async {
+        if let cfg: ReportConfig = try? await request("/api/settings/reports") {
+            reportConfig = cfg
+        }
+    }
+
+    func saveReportConfig(_ cfg: ReportConfig) async {
+        do {
+            let body = try JSONEncoder().encode(cfg)
+            let saved: ReportConfig = try await request("/api/settings/reports", method: "PUT", body: body)
+            reportConfig = saved
+            notify("状态报告设置已保存")
+        } catch {
+            notify("保存失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func sendDailyReportNow() async {
+        struct Resp: Decodable {
+            let status: String
+            let channels: Int
+        }
+        do {
+            let res: Resp = try await request("/api/reports/daily/send", method: "POST")
+            if res.channels == 0 {
+                notify("未发送：请先启用至少一个转发渠道", isError: true)
+            } else {
+                notify("在网状态报告已推送到 \(res.channels) 个渠道")
+            }
+            await loadForwarding()
+        } catch {
+            notify("发送失败：\(error.localizedDescription)", isError: true)
         }
     }
 

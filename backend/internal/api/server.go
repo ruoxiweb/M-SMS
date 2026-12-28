@@ -76,6 +76,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/forwarders", s.handleForwarders)
 	mux.HandleFunc("/api/forwarders/", s.handleForwarderAction)
 	mux.HandleFunc("/api/forward-logs", s.handleForwardLogs)
+	mux.HandleFunc("/api/settings/reports", s.handleReportSettings)
+	mux.HandleFunc("/api/reports/daily/send", s.handleSendDailyReport)
 	mux.HandleFunc("/api/vowifi/presets", s.handleVoWiFiPresets)
 	mux.HandleFunc("/api/pcsc/readers", s.handlePCSCReaders)
 	mux.HandleFunc("/ws", s.handleWS)
@@ -138,12 +140,54 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"name":           "M-SMS",
-		"version":        "0.2.0",
+		"version":        "0.3.0",
 		"pcsc_available": simauth.PCSCAvailable(),
 		"total_slots":    len(slots),
 		"online_slots":   online,
 		"time":           time.Now(),
 	})
+}
+
+func (s *Server) handleReportSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		cfg, err := s.store.GetReportConfig()
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, cfg)
+	case http.MethodPut, http.MethodPost:
+		var req model.ReportConfig
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cur, _ := s.store.GetReportConfig()
+		if req.LastDailyReportDate == "" {
+			req.LastDailyReportDate = cur.LastDailyReportDate
+		}
+		if err := s.store.SaveReportConfig(req); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, req)
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *Server) handleSendDailyReport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	sent, err := s.mgr.SendDailyStatusReport(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "sent", "channels": sent})
 }
 
 func (s *Server) handleSlots(w http.ResponseWriter, r *http.Request) {

@@ -57,8 +57,11 @@ const (
 	cfgAttrInternalIP4  = 1
 	cfgAttrInternalDNS4 = 3
 	cfgAttrInternalIP6  = 8
-	cfgAttrPCSCFIP4     = 20 // 3GPP TS 24.302
-	cfgAttrPCSCFIP6     = 21
+	cfgAttrInternalDNS6 = 10
+	cfgAttrPCSCFIP4     = 20    // 3GPP TS 24.302 / RFC 7651
+	cfgAttrPCSCFIP6     = 21    // 3GPP TS 24.302 / RFC 7651
+	cfgAttrPCSCFIP6Priv = 16384 // Legacy 3GPP private-use P-CSCF IPv6
+	cfgAttrPCSCFIP4Priv = 16385 // Legacy 3GPP private-use P-CSCF IPv4
 )
 
 // RFC 3526 Group 14 (2048-bit MODP) prime
@@ -204,6 +207,85 @@ func (s *IKESession) Close() error {
 		return s.udp.Close()
 	}
 	return nil
+}
+
+// HandleIKEPacket processes incoming ePDG-initiated IKEv2 requests (such as DPD INFORMATIONAL probes)
+// received on UDP 4500 while the ESP tunnel is active.
+func (s *IKESession) HandleIKEPacket(raw []byte) {
+	// Strip RFC 3948 4-byte non-ESP zero marker if present
+	pkt := raw
+	if len(pkt) >= 4 && binary.BigEndian.Uint32(pkt[:4]) == 0 {
+		pkt = pkt[4:]
+	}
+	if len(pkt) < 28 {
+		return
+	}
+	exch := pkt[18]
+	flags := pkt[19]
+	msgID := binary.BigEndian.Uint32(pkt[20:24])
+	isResponse := (flags & ikeFlagResponse) != 0
+	s.logf("Inbound IKEv2 exch=%d flags=0x%02x msgID=%d len=%d", exch, flags, msgID, len(pkt))
+
+	// Respond to ePDG-initiated INFORMATIONAL (DPD liveness check) with an encrypted empty reply
+	if exch == ikeExchInformational && !isResponse {
+		reply, err := s.buildEncryptedResponse(ikeExchInformational, msgID, nil)
+		if err != nil {
+			s.logf("DPD reply build error: %v", err)
+			return
+		}
+		wire := append([]byte{0, 0, 0, 0}, reply...)
+		if err := s.udp.SendTo(s.peer4500, wire); err != nil {
+			s.logf("DPD reply send error: %v", err)
+		} else {
+			s.logf("Replied to ePDG DPD INFORMATIONAL (msgID=%d)", msgID)
+		}
+	}
+}
+
+func (s *IKESession) buildEncryptedResponse(exch byte, msgID uint32, inner []ikePayload) ([]byte, error) {
+	firstInner, innerBytes := marshalPayloads(inner)
+	block, err := aes.NewCipher(s.skEi)
+	if err != nil {
+		return nil, err
+	}
+	iv := make([]byte, 16)
+	_, _ = rand.Read(iv)
+
+	padLen := 16 - ((len(innerBytes) + 1) % 16)
+	if padLen == 16 {
+		padLen = 0
+	}
+	plain := make([]byte, len(innerBytes)+padLen+1)
+	copy(plain, innerBytes)
+	plain[len(plain)-1] = byte(padLen)
+
+	ct := make([]byte, len(plain))
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(ct, plain)
+
+	icvLen := 16
+	if s.hashAlg == "sha1" {
+		icvLen = 12
+	}
+	skData := make([]byte, len(iv)+len(ct)+icvLen)
+	copy(skData, iv)
+	copy(skData[len(iv):], ct)
+
+	pkt := make([]byte, 28+4+len(skData))
+	copy(pkt[0:8], s.spiI[:])
+	copy(pkt[8:16], s.spiR[:])
+	pkt[16] = plSK
+	pkt[17] = ikeVersion20
+	pkt[18] = exch
+	pkt[19] = ikeFlagInitiator | ikeFlagResponse // Responder to peer-initiated request, still original Initiator
+	binary.BigEndian.PutUint32(pkt[20:24], msgID)
+	binary.BigEndian.PutUint32(pkt[24:28], uint32(len(pkt)))
+	pkt[28] = firstInner
+	binary.BigEndian.PutUint16(pkt[30:32], uint16(4+len(skData)))
+	copy(pkt[32:], skData)
+
+	icv := s.prf(s.skAi, pkt[:len(pkt)-icvLen])[:icvLen]
+	copy(pkt[len(pkt)-icvLen:], icv)
+	return pkt, nil
 }
 
 func (s *IKESession) sendRecvIKE(ctx context.Context, pkt []byte) ([]byte, error) {
@@ -429,7 +511,9 @@ func (s *IKESession) computeMSKAuth(idiData, msk []byte) []byte {
 }
 
 func (s *IKESession) setupChildTunnel(spiIn uint32, payloads []ikePayload) error {
-	// Extract Virtual IP & P-CSCF IPs from CP(CFG_REPLY)
+	// Extract Virtual IP & P-CSCF IPs (IPv4 and/or IPv6) from CP(CFG_REPLY)
+	var v4IP, v6IP net.IP
+	var pcscf4, pcscf6 []net.IP
 	if cp := findPayload(payloads, plCP); len(cp) >= 4 && cp[0] == cfgReply {
 		for pos := 4; pos+4 <= len(cp); {
 			atype := binary.BigEndian.Uint16(cp[pos : pos+2]) & 0x7FFF
@@ -438,21 +522,38 @@ func (s *IKESession) setupChildTunnel(spiIn uint32, payloads []ikePayload) error
 				break
 			}
 			val := cp[pos+4 : pos+4+alen]
+			s.logf("CFG_REPLY attr=%d len=%d val=%x", atype, alen, val)
 			switch atype {
 			case cfgAttrInternalIP4:
 				if len(val) == 4 {
-					s.VirtualIP = net.IP(append([]byte(nil), val...))
+					v4IP = net.IP(append([]byte(nil), val...))
 				}
-			case cfgAttrPCSCFIP4:
+			case cfgAttrInternalIP6:
+				if len(val) >= 16 {
+					v6IP = net.IP(append([]byte(nil), val[:16]...))
+				}
+			case cfgAttrPCSCFIP4, cfgAttrPCSCFIP4Priv:
 				if len(val) == 4 {
-					s.PCSCFIPs = append(s.PCSCFIPs, net.IP(append([]byte(nil), val...)))
+					pcscf4 = append(pcscf4, net.IP(append([]byte(nil), val...)))
+				}
+			case cfgAttrPCSCFIP6, cfgAttrPCSCFIP6Priv:
+				if len(val) == 16 {
+					pcscf6 = append(pcscf6, net.IP(append([]byte(nil), val...)))
 				}
 			}
 			pos += 4 + alen
 		}
 	}
+	// Match address family between assigned VirtualIP and returned P-CSCF IPs
+	if v6IP != nil && (v4IP == nil || len(pcscf6) > 0) {
+		s.VirtualIP = v6IP
+		s.PCSCFIPs = pcscf6
+	} else if v4IP != nil {
+		s.VirtualIP = v4IP
+		s.PCSCFIPs = pcscf4
+	}
 	if s.VirtualIP == nil {
-		return errors.New("ePDG did not assign an IPv4 address in CFG_REPLY")
+		return errors.New("ePDG did not assign an IPv4 or IPv6 address in CFG_REPLY")
 	}
 
 	// Extract outbound ESP SPI from SAr2
@@ -821,7 +922,15 @@ func (s *IKESession) parseSelectedIKESA(sa []byte) {
 }
 
 func buildCFGRequest() []byte {
-	attrs := []uint16{cfgAttrInternalIP4, cfgAttrInternalDNS4, cfgAttrPCSCFIP4}
+	// Request dual-stack IPv4 + IPv6 internal addresses, DNS, and P-CSCF (3GPP TS 24.302)
+	attrs := []uint16{
+		cfgAttrInternalIP4,
+		cfgAttrInternalIP6,
+		cfgAttrInternalDNS4,
+		cfgAttrInternalDNS6,
+		cfgAttrPCSCFIP4,
+		cfgAttrPCSCFIP6,
+	}
 	out := make([]byte, 4+len(attrs)*4)
 	out[0] = cfgRequest
 	for i, a := range attrs {
@@ -832,16 +941,31 @@ func buildCFGRequest() []byte {
 }
 
 func buildAnyTS() []byte {
-	// Single IPv4 traffic selector: 0.0.0.0 - 255.255.255.255, all ports
-	out := make([]byte, 4+16)
-	out[0] = 1 // Num TS = 1
-	out[4] = 7 // TS_IPV4_ADDR_RANGE
-	out[5] = 0 // Any protocol
-	binary.BigEndian.PutUint16(out[6:8], 16)
-	binary.BigEndian.PutUint16(out[8:10], 0)
-	binary.BigEndian.PutUint16(out[10:12], 65535)
-	copy(out[12:16], []byte{0, 0, 0, 0})
-	copy(out[16:20], []byte{255, 255, 255, 255})
+	// Dual-stack traffic selectors: TS #1 = IPv4 0.0.0.0-255.255.255.255, TS #2 = IPv6 :: - ffff:...
+	out := make([]byte, 4+16+40)
+	out[0] = 2 // Num TS = 2
+
+	// TS #1: TS_IPV4_ADDR_RANGE (type 7, len 16)
+	ts4 := out[4:20]
+	ts4[0] = 7
+	ts4[1] = 0 // Any protocol
+	binary.BigEndian.PutUint16(ts4[2:4], 16)
+	binary.BigEndian.PutUint16(ts4[4:6], 0)
+	binary.BigEndian.PutUint16(ts4[6:8], 65535)
+	copy(ts4[8:12], []byte{0, 0, 0, 0})
+	copy(ts4[12:16], []byte{255, 255, 255, 255})
+
+	// TS #2: TS_IPV6_ADDR_RANGE (type 8, len 40)
+	ts6 := out[20:60]
+	ts6[0] = 8
+	ts6[1] = 0 // Any protocol
+	binary.BigEndian.PutUint16(ts6[2:4], 40)
+	binary.BigEndian.PutUint16(ts6[4:6], 0)
+	binary.BigEndian.PutUint16(ts6[6:8], 65535)
+	// start = :: (already zeros)
+	for i := 24; i < 40; i++ {
+		ts6[i] = 0xFF
+	}
 	return out
 }
 

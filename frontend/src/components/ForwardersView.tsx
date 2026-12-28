@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   BellRing,
   CheckCircle2,
@@ -8,7 +8,7 @@ import {
   XCircle,
   X,
 } from 'lucide-react';
-import type { ForwardLog, Forwarder, Slot } from '../types';
+import type { ForwardLog, Forwarder, ReportConfig, Slot } from '../types';
 import { api } from '../api';
 
 interface Props {
@@ -82,6 +82,46 @@ export const ForwardersView: React.FC<Props> = ({ slots, forwarders, logs, onRel
     config: {},
   });
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [reportCfg, setReportCfg] = useState<ReportConfig>({
+    daily_enabled: false,
+    daily_time: '09:00',
+    notify_device_online: true,
+    notify_device_offline: true,
+    notify_vowifi_alert: true,
+  });
+  const [sendingReport, setSendingReport] = useState(false);
+
+  useEffect(() => {
+    api.getReportConfig().then(setReportCfg).catch(() => {});
+  }, []);
+
+  const updateReportCfg = async (next: ReportConfig) => {
+    setReportCfg(next);
+    try {
+      const saved = await api.saveReportConfig(next);
+      setReportCfg(saved);
+      notify('状态报告设置已保存');
+    } catch (err: any) {
+      notify(err.message, 'err');
+    }
+  };
+
+  const handleSendReportNow = async () => {
+    setSendingReport(true);
+    try {
+      const res = await api.sendDailyReport();
+      if (res.channels === 0) {
+        notify('未发送：请先启用至少一个转发渠道', 'err');
+      } else {
+        notify(`在网状态报告已推送到 ${res.channels} 个渠道`);
+      }
+      onReload();
+    } catch (err: any) {
+      notify(`发送失败：${err.message}`, 'err');
+    } finally {
+      setSendingReport(false);
+    }
+  };
 
   const openNew = () => {
     setDraft({
@@ -162,6 +202,78 @@ export const ForwardersView: React.FC<Props> = ({ slots, forwarders, logs, onRel
           <Plus className="w-4 h-4" />
           新增转发渠道
         </button>
+      </div>
+
+      {/* Status Reports & Device Online/Offline Alerts */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">状态报告与设备上下线通知</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              通过下方已启用的转发渠道，定时推送每日在网状态、设备连接/离线及 VoWiFi 异常兜底告警
+            </p>
+          </div>
+          <button
+            onClick={handleSendReportNow}
+            disabled={sendingReport}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-50 text-indigo-700 hover:bg-indigo-100 transition cursor-pointer"
+          >
+            <Send className="w-3.5 h-3.5" />
+            {sendingReport ? '发送中...' : '立即发送状态报告'}
+          </button>
+        </div>
+
+        <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4">
+          <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={reportCfg.daily_enabled}
+              onChange={(e) => updateReportCfg({ ...reportCfg, daily_enabled: e.target.checked })}
+              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+            />
+            定时每日在网状态报告
+          </label>
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-slate-500">每天推送时间</span>
+            <input
+              type="time"
+              value={reportCfg.daily_time}
+              onChange={(e) => setReportCfg({ ...reportCfg, daily_time: e.target.value })}
+              onBlur={() => updateReportCfg(reportCfg)}
+              className="px-2.5 py-1 rounded-lg border border-slate-200 font-mono text-xs"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-6 text-xs text-slate-700">
+          <label className="inline-flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={reportCfg.notify_device_online}
+              onChange={(e) => updateReportCfg({ ...reportCfg, notify_device_online: e.target.checked })}
+              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+            />
+            设备已连接报告
+          </label>
+          <label className="inline-flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={reportCfg.notify_device_offline}
+              onChange={(e) => updateReportCfg({ ...reportCfg, notify_device_offline: e.target.checked })}
+              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+            />
+            设备已离线报告
+          </label>
+          <label className="inline-flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={reportCfg.notify_vowifi_alert}
+              onChange={(e) => updateReportCfg({ ...reportCfg, notify_vowifi_alert: e.target.checked })}
+              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+            />
+            VoWiFi 异常兜底告警
+          </label>
+        </div>
       </div>
 
       {/* Forwarders Grid */}

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-0.2.0}"
+VERSION="${VERSION:-0.3.0}"
 ARCH="${ARCH:-$(uname -m)}"
 GO_BIN="${GO_BIN:-go}"
 NPM_BIN="${NPM_BIN:-npm}"

@@ -194,7 +194,7 @@ export default function App() {
         </div>
 
         {/* Bottom Live Status */}
-        <div className="p-4 border-t border-slate-100 space-y-2.5">
+        <div className="p-4 space-y-2.5">
           <div className="rounded-xl bg-slate-50 border border-slate-200/70 p-3 space-y-1.5">
             <div className="flex items-center justify-between text-xs">
               <span className="text-slate-500">实时总线</span>
@@ -229,7 +229,7 @@ export default function App() {
               </span>
             </div>
           </div>
-          <div className="text-[11px] text-slate-400 text-center">M-SMS v0.2.0 · MIT Open Source</div>
+          <div className="text-[11px] text-slate-400 text-center">M-SMS v0.3.0 · MIT Open Source</div>
         </div>
       </aside>
 

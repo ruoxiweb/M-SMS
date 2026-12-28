@@ -134,7 +134,67 @@ func TestDecodeRPSMSToPDUDecode(t *testing.T) {
 		t.Fatalf("unexpected decoded IMS SMS: %+v", sms)
 	}
 	ack := EncodeRPAck(decodedRP.MsgRef)
-	if !bytes.Equal(ack, []byte{0x02, 0x07}) {
+	if !bytes.Equal(ack, []byte{0x02, 0x07, 0x41, 0x02, 0x00, 0x00}) {
 		t.Fatalf("unexpected RP-ACK: %X", ack)
+	}
+}
+
+func TestInnerSIPESPRoundtrip(t *testing.T) {
+	sa := &InnerSIPSA{
+		Alg:         "hmac-sha-1-96",
+		EAlg:        "aes-cbc",
+		IK:          bytes.Repeat([]byte{0x12}, 16),
+		CK:          bytes.Repeat([]byte{0x34}, 16),
+		ClientSPIC:  1001,
+		ClientSPIS:  1002,
+		ServerSPIC:  2001,
+		ServerSPIS:  2002,
+		ClientPortC: 32000,
+		ClientPortS: 32001,
+		ServerPortC: 5061,
+		ServerPortS: 5062,
+	}
+	payload := []byte("MESSAGE sip:test SIP/2.0\r\nContent-Length: 0\r\n\r\n")
+	esp, err := WrapInnerESP(sa, sa.ClientSPIS, 1, payload, 6)
+	if err != nil {
+		t.Fatalf("WrapInnerESP: %v", err)
+	}
+	got, proto, err := UnwrapInnerESP(sa, esp)
+	if err != nil || proto != 6 || !bytes.Equal(got, payload) {
+		t.Fatalf("UnwrapInnerESP mismatch: err=%v proto=%d len=%d", err, proto, len(got))
+	}
+}
+
+func TestSIPStreamFramer(t *testing.T) {
+	f := &SIPStreamFramer{}
+	m1 := "SIP/2.0 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+	m2 := "MESSAGE sip:x SIP/2.0\r\nContent-Length: 0\r\n\r\n"
+	stream := "\r\n\r\n" + m1 + m2
+	var out [][]byte
+	for i := 0; i < len(stream); i += 7 {
+		end := i + 7
+		if end > len(stream) {
+			end = len(stream)
+		}
+		out = append(out, f.Push([]byte(stream[i:end]))...)
+	}
+	if len(out) != 2 || string(out[0]) != m1 || string(out[1]) != m2 {
+		t.Fatalf("unexpected framed SIP messages: %d", len(out))
+	}
+}
+
+func TestExtractPhoneFromAssociatedURIs(t *testing.T) {
+	hdrs := []string{
+		"<sip:12137854967@msg.pc.t-mobile.com>",
+		"<sip:+12137854967@msg.pc.t-mobile.com>",
+		"<sip:310240494427246@ims.mnc240.mcc310.3gppnetwork.org>",
+	}
+	got := extractPhoneFromAssociatedURIs(hdrs)
+	if got != "+12137854967" {
+		t.Fatalf("extractPhoneFromAssociatedURIs = %q want +12137854967", got)
+	}
+	got2 := extractPhoneFromAssociatedURIs([]string{"<sip:310240494427246@ims.mnc240.mcc310.3gppnetwork.org>"})
+	if got2 != "" {
+		t.Fatalf("expected empty for IMSI-only URI, got %q", got2)
 	}
 }

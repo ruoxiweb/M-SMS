@@ -12,9 +12,10 @@ import (
 
 // SessionCallbacks receives live state changes, logs, and incoming SMS PDUs from a running VoWiFi tunnel.
 type SessionCallbacks struct {
-	OnState func(state string, errMsg string)
-	OnLog   func(line string)
-	OnSMS   func(fullPDUHex string)
+	OnState       func(state string, errMsg string)
+	OnLog         func(line string)
+	OnSMS         func(fullPDUHex string)
+	OnPhoneNumber func(phone string)
 }
 
 type activeTunnel struct {
@@ -99,7 +100,11 @@ func (r *Runner) Start(
 			AuthFunc: simClient.AuthenticateAKA,
 		}
 
-		ikeSess, err := DialEPDG(ctx, IKEConfig{
+		var ikeSess *IKESession
+		var ims *IMSClient
+		var lastErr error
+
+		sess, err := DialEPDG(ctx, IKEConfig{
 			EPDGHost: epdgHost,
 			ProxyURL: proxyURL,
 			NAI:      nai,
@@ -108,37 +113,51 @@ func (r *Runner) Start(
 			Logf:     func(f string, a ...any) { logf("[ePDG] "+f, a...) },
 		})
 		if err != nil {
-			logf("[VoWiFi] ERROR: %v", err)
-			setState("error", err.Error())
+			lastErr = err
+		} else {
+			r.mu.Lock()
+			at.ike = sess
+			r.mu.Unlock()
+
+			setState("tunnel_up", "")
+			if len(sess.PCSCFIPs) == 0 {
+				_ = sess.Close()
+				lastErr = fmt.Errorf("ePDG tunnel established, but no P-CSCF IP returned in CFG_REPLY")
+			} else {
+				var regErr error
+				for _, pcscf := range sess.PCSCFIPs {
+					cand := NewIMSClient(
+						sess.Tunnel,
+						pcscf,
+						id,
+						simClient.AuthenticateAKA,
+						cb.OnSMS,
+						func(f string, a ...any) { logf("[IMS] "+f, a...) },
+					)
+					cand.IKE = sess
+					cand.OnPhoneNumber = cb.OnPhoneNumber
+					if err := cand.Register(ctx); err != nil {
+						logf("[VoWiFi] P-CSCF %s registration failed: %v", pcscf, err)
+						regErr = err
+						continue
+					}
+					ims = cand
+					ikeSess = sess
+					regErr = nil
+					break
+				}
+				if ims == nil {
+					_ = sess.Close()
+					lastErr = regErr
+				}
+			}
+		}
+		if lastErr != nil || ims == nil || ikeSess == nil {
+			logf("[VoWiFi] ERROR: %v", lastErr)
+			setState("error", lastErr.Error())
 			return
 		}
-
-		r.mu.Lock()
-		at.ike = ikeSess
-		r.mu.Unlock()
 		defer ikeSess.Close()
-
-		setState("tunnel_up", "")
-		if len(ikeSess.PCSCFIPs) == 0 {
-			msg := "ePDG tunnel established, but no P-CSCF IPv4 returned in CFG_REPLY"
-			logf("[VoWiFi] WARNING: %s", msg)
-			setState("error", msg)
-			return
-		}
-
-		ims := NewIMSClient(
-			ikeSess.Tunnel,
-			ikeSess.PCSCFIPs[0],
-			id,
-			simClient.AuthenticateAKA,
-			cb.OnSMS,
-			func(f string, a ...any) { logf("[IMS] "+f, a...) },
-		)
-		if err := ims.Register(ctx); err != nil {
-			logf("[VoWiFi] IMS registration error: %v", err)
-			setState("error", err.Error())
-			return
-		}
 
 		setState("registered", "")
 		if err := ims.ServeLoop(ctx); err != nil && ctx.Err() == nil {

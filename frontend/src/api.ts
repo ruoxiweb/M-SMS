@@ -1,4 +1,4 @@
-import type { CarrierPreset, ForwardLog, Forwarder, Message, PCSCStatus, ProbeResult, SIMIdentity, Slot } from './types';
+import type { CarrierPreset, ForwardLog, Forwarder, Message, PCSCStatus, ProbeResult, ReportConfig, SIMIdentity, Slot } from './types';
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -75,4 +75,8 @@ export const api = {
     req<{ status: string }>(`/api/forwarders/${encodeURIComponent(id)}/test`, { method: 'POST' }),
   listForwardLogs: () => req<ForwardLog[]>('/api/forward-logs'),
   listVoWiFiPresets: () => req<CarrierPreset[]>('/api/vowifi/presets'),
+  getReportConfig: () => req<ReportConfig>('/api/settings/reports'),
+  saveReportConfig: (cfg: ReportConfig) =>
+    req<ReportConfig>('/api/settings/reports', { method: 'PUT', body: JSON.stringify(cfg) }),
+  sendDailyReport: () => req<{ status: string; channels: number }>('/api/reports/daily/send', { method: 'POST' }),
 };

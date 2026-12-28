@@ -3,12 +3,24 @@ package model
 import "time"
 
 type VoWiFiConfig struct {
-	Enabled       bool   `json:"enabled"`
-	CarrierPreset string `json:"carrier_preset"`
-	EPDGHost      string `json:"epdg_host"`
-	ProxyURL      string `json:"proxy_url"` // e.g. socks5://127.0.0.1:7890
-	IMSState      string `json:"ims_state"` // idle | authenticating | tunnel_up | registered | error
-	LastError     string `json:"last_error,omitempty"`
+	Enabled          bool   `json:"enabled"`
+	CarrierPreset    string `json:"carrier_preset"`
+	EPDGHost         string `json:"epdg_host"`
+	ProxyURL         string `json:"proxy_url"`         // e.g. socks5://127.0.0.1:7890
+	AutoRadioSwitch  bool   `json:"auto_radio_switch"` // VoWiFi 正常时自动关闭蜂窝(AT+CFUN=4)，异常重试3次失败后恢复蜂窝漫游(禁数据)
+	CellularFallback bool   `json:"cellular_fallback,omitempty"`
+	RetryCount       int    `json:"retry_count,omitempty"`
+	IMSState         string `json:"ims_state"` // idle | authenticating | tunnel_up | registered | error
+	LastError        string `json:"last_error,omitempty"`
+}
+
+type ReportConfig struct {
+	DailyEnabled        bool   `json:"daily_enabled"`
+	DailyTime           string `json:"daily_time"` // "HH:MM", default "09:00"
+	NotifyDeviceOnline  bool   `json:"notify_device_online"`
+	NotifyDeviceOffline bool   `json:"notify_device_offline"`
+	NotifyVoWiFiAlert   bool   `json:"notify_vowifi_alert"`
+	LastDailyReportDate string `json:"last_daily_report_date,omitempty"`
 }
 
 type Slot struct {

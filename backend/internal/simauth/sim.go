@@ -73,8 +73,8 @@ func (c *Client) TransmitAuto(ctx context.Context, ch byte, apdu []byte) (data [
 	}
 	sw1, sw2 := raw[len(raw)-2], raw[len(raw)-1]
 
-	// 6C xx: re-issue with corrected Le
-	if sw1 == 0x6C && len(cmd) >= 5 {
+	// 6C xx or 67 xx (non-zero Le hint): re-issue with corrected Le
+	if (sw1 == 0x6C || (sw1 == 0x67 && sw2 > 0)) && len(cmd) >= 5 {
 		cmd[len(cmd)-1] = sw2
 		raw, err = c.transport.Transmit(ctx, ch, cmd)
 		if err != nil {
@@ -117,6 +117,24 @@ func swOK(sw uint16) bool {
 	return hi == 0x90 || hi == 0x91
 }
 
+// openAppChannel tries OpenLogicalChannel first; if the modem baseband has exhausted SIM logical channels
+// (e.g., ML307A returning +CME ERROR: 20 while VoLTE is active), it falls back to SELECT BY DF NAME on basic channel 0.
+func (c *Client) openAppChannel(ctx context.Context, aidBytes []byte) (byte, func(), error) {
+	if ch, err := c.transport.OpenLogicalChannel(ctx, aidBytes); err == nil {
+		return ch, func() { _ = c.transport.CloseLogicalChannel(ctx, ch) }, nil
+	}
+	sel := make([]byte, 0, 5+len(aidBytes))
+	sel = append(sel, 0x00, 0xA4, 0x04, 0x04, byte(len(aidBytes)))
+	sel = append(sel, aidBytes...)
+	if _, sw, err := c.TransmitAuto(ctx, 0, sel); err == nil && swOK(sw) {
+		return 0, func() {}, nil
+	} else if err != nil {
+		return 0, nil, err
+	} else {
+		return 0, nil, fmt.Errorf("SELECT AID on channel 0 failed with SW=%04X", sw)
+	}
+}
+
 // ReadIdentity reads ICCID, EF_DIR (USIM/ISIM AIDs), IMSI, MNC length (EF_AD), and optional ISIM IMPI/IMPU/DOMAIN.
 func (c *Client) ReadIdentity(ctx context.Context) (*SIMIdentity, error) {
 	id := &SIMIdentity{MNCLength: 2}
@@ -149,15 +167,13 @@ func (c *Client) ReadIdentity(ctx context.Context) (*SIMIdentity, error) {
 		}
 	}
 
-	// 3. Open USIM channel to read EF_IMSI (6F07) and EF_AD (6FAD)
+	// 3. Open USIM channel (logical or channel 0 fallback) to read EF_IMSI (6F07) and EF_AD (6FAD)
 	usimAID := id.USIMAID
 	if usimAID == "" {
 		usimAID = "A0000000871002"
 	}
 	aidBytes, _ := hex.DecodeString(usimAID)
-	ch, err := c.transport.OpenLogicalChannel(ctx, aidBytes)
-	if err == nil {
-		defer c.transport.CloseLogicalChannel(ctx, ch)
+	if ch, closeCh, err := c.openAppChannel(ctx, aidBytes); err == nil {
 		if _, sw, err := c.TransmitAuto(ctx, ch, []byte{0x00, 0xA4, 0x00, 0x04, 0x02, 0x6F, 0x07}); err == nil && swOK(sw) {
 			if b, sw2, err := c.TransmitAuto(ctx, ch, []byte{0x00, 0xB0, 0x00, 0x00, 0x09}); err == nil && swOK(sw2) {
 				id.IMSI = decodeIMSI(b)
@@ -171,16 +187,17 @@ func (c *Client) ReadIdentity(ctx context.Context) (*SIMIdentity, error) {
 				}
 			}
 		}
+		closeCh()
 	}
 
 	// 4. If ISIM exists, read EF_IMPI (6F02), EF_DOMAIN (6F03), EF_IMPU (6F04)
 	if id.ISIMAID != "" {
 		isimBytes, _ := hex.DecodeString(id.ISIMAID)
-		if ich, err := c.transport.OpenLogicalChannel(ctx, isimBytes); err == nil {
-			defer c.transport.CloseLogicalChannel(ctx, ich)
+		if ich, closeIch, err := c.openAppChannel(ctx, isimBytes); err == nil {
 			id.IMPI = c.readTLVStringBinary(ctx, ich, []byte{0x6F, 0x02})
 			id.Domain = c.readTLVStringBinary(ctx, ich, []byte{0x6F, 0x03})
 			id.IMPU = c.readTLVStringRecord(ctx, ich, []byte{0x6F, 0x04})
+			closeIch()
 		}
 	}
 
@@ -220,11 +237,11 @@ func (c *Client) AuthenticateAKA(ctx context.Context, aidHex string, randBytes, 
 		return nil, err
 	}
 
-	ch, err := c.transport.OpenLogicalChannel(ctx, aid)
+	ch, closeCh, err := c.openAppChannel(ctx, aid)
 	if err != nil {
-		return nil, fmt.Errorf("open logical channel (%s): %w", aidHex, err)
+		return nil, fmt.Errorf("open app channel (%s): %w", aidHex, err)
 	}
-	defer c.transport.CloseLogicalChannel(ctx, ch)
+	defer closeCh()
 
 	// Build 3GPP TS 31.102 AUTHENTICATE APDU:
 	// CLA=00 INS=88 P1=00 P2=81 Lc=22 [10 RAND(16) 10 AUTN(16)] Le=00
@@ -301,10 +318,15 @@ func ParseAKAResponse(data []byte) (*AKAResult, error) {
 }
 
 func (c *Client) readTLVStringBinary(ctx context.Context, ch byte, fid []byte) string {
-	if _, sw, err := c.TransmitAuto(ctx, ch, []byte{0x00, 0xA4, 0x00, 0x04, 0x02, fid[0], fid[1]}); err != nil || !swOK(sw) {
+	fcp, sw, err := c.TransmitAuto(ctx, ch, []byte{0x00, 0xA4, 0x00, 0x04, 0x02, fid[0], fid[1]})
+	if err != nil || !swOK(sw) {
 		return ""
 	}
-	b, sw, err := c.TransmitAuto(ctx, ch, []byte{0x00, 0xB0, 0x00, 0x00, 0x00})
+	readLen := parseFCPFileSize(fcp)
+	if readLen == 0 || readLen > 0x7F {
+		readLen = 0x40
+	}
+	b, sw, err := c.TransmitAuto(ctx, ch, []byte{0x00, 0xB0, 0x00, 0x00, readLen})
 	if err != nil || !swOK(sw) {
 		return ""
 	}
@@ -312,14 +334,32 @@ func (c *Client) readTLVStringBinary(ctx context.Context, ch byte, fid []byte) s
 }
 
 func (c *Client) readTLVStringRecord(ctx context.Context, ch byte, fid []byte) string {
-	if _, sw, err := c.TransmitAuto(ctx, ch, []byte{0x00, 0xA4, 0x00, 0x04, 0x02, fid[0], fid[1]}); err != nil || !swOK(sw) {
+	fcp, sw, err := c.TransmitAuto(ctx, ch, []byte{0x00, 0xA4, 0x00, 0x04, 0x02, fid[0], fid[1]})
+	if err != nil || !swOK(sw) {
 		return ""
 	}
-	b, sw, err := c.TransmitAuto(ctx, ch, []byte{0x00, 0xB2, 0x01, 0x04, 0x00})
+	recLen := parseFCPRecordLen(fcp)
+	if recLen == 0 {
+		recLen = 0x40
+	}
+	b, sw, err := c.TransmitAuto(ctx, ch, []byte{0x00, 0xB2, 0x01, 0x04, recLen})
 	if err != nil || !swOK(sw) {
 		return ""
 	}
 	return extractTag80String(b)
+}
+
+func parseFCPFileSize(fcp []byte) byte {
+	// Look for Tag 0x80 len=2 (File Size: 80 02 hi lo)
+	for i := 0; i+4 <= len(fcp); i++ {
+		if fcp[i] == 0x80 && fcp[i+1] == 0x02 {
+			size := int(fcp[i+2])<<8 | int(fcp[i+3])
+			if size > 0 && size <= 0xFF {
+				return byte(size)
+			}
+		}
+	}
+	return 0
 }
 
 func extractTag80String(b []byte) string {

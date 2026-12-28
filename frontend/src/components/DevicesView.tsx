@@ -61,6 +61,7 @@ export const DevicesView: React.FC<Props> = ({
   const [vwPreset, setVwPreset] = useState('');
   const [vwEpdg, setVwEpdg] = useState('');
   const [vwProxy, setVwProxy] = useState('');
+  const [vwAutoSwitch, setVwAutoSwitch] = useState(false);
   const [probeRes, setProbeRes] = useState<ProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
   const [simInfo, setSimInfo] = useState<SIMIdentity | null>(null);
@@ -77,6 +78,7 @@ export const DevicesView: React.FC<Props> = ({
     setVwPreset(sl.vowifi?.carrier_preset || '');
     setVwEpdg(sl.vowifi?.epdg_host || '');
     setVwProxy(sl.vowifi?.proxy_url || '');
+    setVwAutoSwitch(Boolean(sl.vowifi?.auto_radio_switch));
     setProbeRes(null);
     setSimInfo(null);
   };
@@ -131,6 +133,7 @@ export const DevicesView: React.FC<Props> = ({
           carrier_preset: vwPreset,
           epdg_host: vwEpdg.trim(),
           proxy_url: vwProxy.trim(),
+          auto_radio_switch: vwAutoSwitch,
         },
       });
       notify('卡槽配置已保存');
@@ -336,7 +339,9 @@ export const DevicesView: React.FC<Props> = ({
                       <span
                         title={sl.vowifi?.last_error || ''}
                         className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border ${
-                          sl.vowifi?.ims_state === 'registered'
+                          sl.vowifi?.cellular_fallback
+                            ? 'bg-amber-50 text-amber-700 border-amber-200/70'
+                            : sl.vowifi?.ims_state === 'registered'
                             ? 'bg-emerald-50 text-emerald-700 border-emerald-200/70'
                             : sl.vowifi?.ims_state === 'authenticating' || sl.vowifi?.ims_state === 'tunnel_up'
                             ? 'bg-amber-50 text-amber-700 border-amber-200/70 animate-pulse'
@@ -346,10 +351,16 @@ export const DevicesView: React.FC<Props> = ({
                         }`}
                       >
                         <Wifi className="w-3 h-3" />
-                        {sl.vowifi?.ims_state === 'registered'
-                          ? 'VoWiFi · IMS 已注册'
+                        {sl.vowifi?.cellular_fallback
+                          ? '蜂窝漫游兜底 (无数据)'
+                          : sl.vowifi?.ims_state === 'registered'
+                          ? sl.vowifi?.auto_radio_switch
+                            ? 'VoWiFi · 蜂窝已关'
+                            : 'VoWiFi · IMS 已注册'
                           : sl.vowifi?.ims_state === 'authenticating'
-                          ? 'VoWiFi · EAP-AKA 握手中'
+                          ? sl.vowifi?.retry_count
+                            ? `VoWiFi 重试中 (${sl.vowifi.retry_count}/3)`
+                            : 'VoWiFi · EAP-AKA 握手中'
                           : sl.vowifi?.ims_state === 'tunnel_up'
                           ? 'VoWiFi · 隧道已建 / IMS 注册中'
                           : sl.vowifi?.ims_state === 'error'
@@ -591,6 +602,23 @@ export const DevicesView: React.FC<Props> = ({
                       className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white font-mono text-xs focus:outline-none focus:ring-2 focus:ring-sky-500/30"
                     />
                   </div>
+
+                  <label className="flex items-start gap-2.5 pt-1 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={vwAutoSwitch}
+                      onChange={(e) => setVwAutoSwitch(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <span className="text-xs text-slate-700 leading-relaxed">
+                      <span className="font-medium text-slate-900">
+                        智能蜂窝切换（VoWiFi 正常自动关蜂窝，异常重试 3 次恢复漫游 · 禁数据）
+                      </span>
+                      <span className="block text-[11px] text-slate-500 mt-0.5">
+                        VoWiFi 注册成功后下发 AT+CFUN=4 关闭蜂窝射频；若连续重试 3 次仍异常，关闭数据连接并恢复纯短信蜂窝漫游兜底。
+                      </span>
+                    </span>
+                  </label>
 
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <button

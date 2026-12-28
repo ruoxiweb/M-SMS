@@ -3,8 +3,20 @@ export interface VoWiFiConfig {
   carrier_preset: string;
   epdg_host: string;
   proxy_url: string;
+  auto_radio_switch?: boolean;
+  cellular_fallback?: boolean;
+  retry_count?: number;
   ims_state: string;
   last_error?: string;
+}
+
+export interface ReportConfig {
+  daily_enabled: boolean;
+  daily_time: string;
+  notify_device_online: boolean;
+  notify_device_offline: boolean;
+  notify_vowifi_alert: boolean;
+  last_daily_report_date?: string;
 }
 
 export interface Slot {

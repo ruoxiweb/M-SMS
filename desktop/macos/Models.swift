@@ -5,6 +5,9 @@ struct VoWiFiConfig: Codable, Equatable, Hashable {
     var carrierPreset: String
     var epdgHost: String
     var proxyURL: String
+    var autoRadioSwitch: Bool
+    var cellularFallback: Bool
+    var retryCount: Int
     var imsState: String
     var lastError: String?
 
@@ -13,6 +16,9 @@ struct VoWiFiConfig: Codable, Equatable, Hashable {
         case carrierPreset = "carrier_preset"
         case epdgHost = "epdg_host"
         case proxyURL = "proxy_url"
+        case autoRadioSwitch = "auto_radio_switch"
+        case cellularFallback = "cellular_fallback"
+        case retryCount = "retry_count"
         case imsState = "ims_state"
         case lastError = "last_error"
     }
@@ -22,6 +28,9 @@ struct VoWiFiConfig: Codable, Equatable, Hashable {
         carrierPreset: String = "",
         epdgHost: String = "",
         proxyURL: String = "",
+        autoRadioSwitch: Bool = false,
+        cellularFallback: Bool = false,
+        retryCount: Int = 0,
         imsState: String = "idle",
         lastError: String? = nil
     ) {
@@ -29,8 +38,68 @@ struct VoWiFiConfig: Codable, Equatable, Hashable {
         self.carrierPreset = carrierPreset
         self.epdgHost = epdgHost
         self.proxyURL = proxyURL
+        self.autoRadioSwitch = autoRadioSwitch
+        self.cellularFallback = cellularFallback
+        self.retryCount = retryCount
         self.imsState = imsState
         self.lastError = lastError
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        carrierPreset = try c.decodeIfPresent(String.self, forKey: .carrierPreset) ?? ""
+        epdgHost = try c.decodeIfPresent(String.self, forKey: .epdgHost) ?? ""
+        proxyURL = try c.decodeIfPresent(String.self, forKey: .proxyURL) ?? ""
+        autoRadioSwitch = try c.decodeIfPresent(Bool.self, forKey: .autoRadioSwitch) ?? false
+        cellularFallback = try c.decodeIfPresent(Bool.self, forKey: .cellularFallback) ?? false
+        retryCount = try c.decodeIfPresent(Int.self, forKey: .retryCount) ?? 0
+        imsState = try c.decodeIfPresent(String.self, forKey: .imsState) ?? "idle"
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+    }
+}
+
+struct ReportConfig: Codable, Equatable {
+    var dailyEnabled: Bool
+    var dailyTime: String
+    var notifyDeviceOnline: Bool
+    var notifyDeviceOffline: Bool
+    var notifyVoWiFiAlert: Bool
+    var lastDailyReportDate: String?
+
+    enum CodingKeys: String, CodingKey {
+        case dailyEnabled = "daily_enabled"
+        case dailyTime = "daily_time"
+        case notifyDeviceOnline = "notify_device_online"
+        case notifyDeviceOffline = "notify_device_offline"
+        case notifyVoWiFiAlert = "notify_vowifi_alert"
+        case lastDailyReportDate = "last_daily_report_date"
+    }
+
+    init(
+        dailyEnabled: Bool = false,
+        dailyTime: String = "09:00",
+        notifyDeviceOnline: Bool = true,
+        notifyDeviceOffline: Bool = true,
+        notifyVoWiFiAlert: Bool = true,
+        lastDailyReportDate: String? = nil
+    ) {
+        self.dailyEnabled = dailyEnabled
+        self.dailyTime = dailyTime
+        self.notifyDeviceOnline = notifyDeviceOnline
+        self.notifyDeviceOffline = notifyDeviceOffline
+        self.notifyVoWiFiAlert = notifyVoWiFiAlert
+        self.lastDailyReportDate = lastDailyReportDate
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        dailyEnabled = try c.decodeIfPresent(Bool.self, forKey: .dailyEnabled) ?? false
+        dailyTime = try c.decodeIfPresent(String.self, forKey: .dailyTime) ?? "09:00"
+        notifyDeviceOnline = try c.decodeIfPresent(Bool.self, forKey: .notifyDeviceOnline) ?? true
+        notifyDeviceOffline = try c.decodeIfPresent(Bool.self, forKey: .notifyDeviceOffline) ?? true
+        notifyVoWiFiAlert = try c.decodeIfPresent(Bool.self, forKey: .notifyVoWiFiAlert) ?? true
+        lastDailyReportDate = try c.decodeIfPresent(String.self, forKey: .lastDailyReportDate)
     }
 }
 

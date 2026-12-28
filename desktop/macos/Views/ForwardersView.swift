@@ -4,10 +4,122 @@ struct ForwardersView: View {
     @EnvironmentObject var store: AppStore
     @State private var editingForwarder: Forwarder?
     @State private var showNew = false
+    @State private var sendingReport = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
+                // Status Report & Device Online/Offline Alerts Card
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Label("状态报告与设备通知", systemImage: "bell.badge")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button {
+                            sendingReport = true
+                            Task {
+                                await store.sendDailyReportNow()
+                                sendingReport = false
+                            }
+                        } label: {
+                            Label(sendingReport ? "发送中..." : "立即发送状态报告", systemImage: "paperplane.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(sendingReport)
+                    }
+
+                    Text("通过下方已启用的转发渠道，自动推送每日在网状态汇总、设备上线/离线报告及 VoWiFi 切换蜂窝兜底告警。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Divider()
+
+                    HStack(spacing: 12) {
+                        Toggle(
+                            "定时每日在网状态报告",
+                            isOn: Binding(
+                                get: { store.reportConfig.dailyEnabled },
+                                set: { val in
+                                    var next = store.reportConfig
+                                    next.dailyEnabled = val
+                                    Task { await store.saveReportConfig(next) }
+                                }
+                            )
+                        )
+                        .toggleStyle(.switch)
+                        Spacer()
+                        HStack(spacing: 6) {
+                            Text("每天时间")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField(
+                                "09:00",
+                                text: Binding(
+                                    get: { store.reportConfig.dailyTime },
+                                    set: { store.reportConfig.dailyTime = $0 }
+                                )
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(width: 68)
+                            .onSubmit {
+                                Task { await store.saveReportConfig(store.reportConfig) }
+                            }
+                            Button("保存时间") {
+                                Task { await store.saveReportConfig(store.reportConfig) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    HStack(spacing: 24) {
+                        Toggle(
+                            "设备已连接报告",
+                            isOn: Binding(
+                                get: { store.reportConfig.notifyDeviceOnline },
+                                set: { val in
+                                    var next = store.reportConfig
+                                    next.notifyDeviceOnline = val
+                                    Task { await store.saveReportConfig(next) }
+                                }
+                            )
+                        )
+                        .toggleStyle(.switch)
+
+                        Toggle(
+                            "设备已离线报告",
+                            isOn: Binding(
+                                get: { store.reportConfig.notifyDeviceOffline },
+                                set: { val in
+                                    var next = store.reportConfig
+                                    next.notifyDeviceOffline = val
+                                    Task { await store.saveReportConfig(next) }
+                                }
+                            )
+                        )
+                        .toggleStyle(.switch)
+
+                        Toggle(
+                            "VoWiFi 异常兜底告警",
+                            isOn: Binding(
+                                get: { store.reportConfig.notifyVoWiFiAlert },
+                                set: { val in
+                                    var next = store.reportConfig
+                                    next.notifyVoWiFiAlert = val
+                                    Task { await store.saveReportConfig(next) }
+                                }
+                            )
+                        )
+                        .toggleStyle(.switch)
+                        Spacer()
+                    }
+                    .font(.caption)
+                }
+                .padding(16)
+                .glassCard(cornerRadius: 16)
+
                 if store.forwarders.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "paperplane")
@@ -63,7 +175,7 @@ struct ForwardersView: View {
                                         .foregroundStyle(log.status == "ok" ? .green : .red)
                                     Text(log.forwarderName)
                                         .font(.caption.weight(.medium))
-                                    Text("SMS #\(log.messageId)")
+                                    Text(log.messageId > 0 ? "SMS #\(log.messageId)" : "系统报告")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                     if let err = log.error, !err.isEmpty {

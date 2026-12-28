@@ -101,6 +101,11 @@ CREATE TABLE IF NOT EXISTS forward_logs (
 	error TEXT NOT NULL DEFAULT '',
 	timestamp DATETIME NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS app_settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL DEFAULT '{}'
+);
 `
 	_, err := s.db.Exec(schema)
 	if err != nil {
@@ -245,6 +250,49 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 
 func (s *Store) UpdateMessageForwardStatus(id int64, status string) error {
 	_, err := s.db.Exec(`UPDATE messages SET forward_status = ? WHERE id = ?`, status, id)
+	return err
+}
+
+func (s *Store) CountMessagesSince(since time.Time) (int, error) {
+	var cnt int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE direction = 'in' AND timestamp >= ?`, since).Scan(&cnt)
+	return cnt, err
+}
+
+func (s *Store) GetReportConfig() (model.ReportConfig, error) {
+	cfg := model.ReportConfig{
+		DailyEnabled:        false,
+		DailyTime:           "09:00",
+		NotifyDeviceOnline:  true,
+		NotifyDeviceOffline: true,
+		NotifyVoWiFiAlert:   true,
+	}
+	var raw string
+	err := s.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'report_config'`).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return cfg, nil
+	}
+	if err != nil {
+		return cfg, err
+	}
+	_ = json.Unmarshal([]byte(raw), &cfg)
+	if cfg.DailyTime == "" {
+		cfg.DailyTime = "09:00"
+	}
+	return cfg, nil
+}
+
+func (s *Store) SaveReportConfig(cfg model.ReportConfig) error {
+	if cfg.DailyTime == "" {
+		cfg.DailyTime = "09:00"
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`
+INSERT INTO app_settings (key, value) VALUES ('report_config', ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value`, string(raw))
 	return err
 }
 

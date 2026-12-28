@@ -104,10 +104,32 @@ struct MainRootView: View {
                 .tag(tab)
             }
             .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 195, ideal: 215, max: 250)
+            .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 255)
+            .safeAreaInset(edge: .top, spacing: 6) {
+                HStack(spacing: 10) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 34, height: 34)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .shadow(color: .black.opacity(0.14), radius: 3, y: 1.5)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("M-SMS")
+                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                            .foregroundStyle(.primary)
+                        Text("4G & VoWiFi Gateway")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+                .padding(.bottom, 6)
+            }
             .safeAreaInset(edge: .bottom) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Divider()
                     HStack {
                         Circle()
                             .fill(store.wsConnected ? Color.green : Color.orange)
@@ -116,7 +138,7 @@ struct MainRootView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text("v0.2")
+                        Text("v0.3")
                             .font(.caption2.monospaced())
                             .foregroundStyle(.tertiary)
                     }
@@ -128,6 +150,18 @@ struct MainRootView: View {
                             .fontWeight(.medium)
                     }
                     .font(.caption2)
+
+                    if store.vowifiCount > 0 {
+                        HStack {
+                            Text("VoWiFi 已注册")
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("\(store.vowifiRegisteredCount) / \(store.vowifiCount)")
+                                .fontWeight(.medium)
+                                .foregroundStyle(store.vowifiRegisteredCount > 0 ? .green : .secondary)
+                        }
+                        .font(.caption2)
+                    }
 
                     HStack {
                         Text("PC/SC 读卡器")
@@ -273,6 +307,14 @@ struct MenuBarPopoverView: View {
                     openWindow(id: "main")
                 } label: {
                     Label("打开 M-SMS 主窗口", systemImage: "macwindow")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.borderless)
+
+                Button {
+                    Task { await store.sendDailyReportNow() }
+                } label: {
+                    Label("立即推送在网状态报告", systemImage: "chart.bar.doc.horizontal")
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.borderless)

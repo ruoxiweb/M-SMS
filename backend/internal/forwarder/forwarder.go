@@ -102,6 +102,103 @@ func Send(ctx context.Context, f model.Forwarder, msg model.Message) error {
 	}
 }
 
+// SendNotice dispatches a system status/device/VoWiFi report to a configured channel.
+func SendNotice(ctx context.Context, f model.Forwarder, eventType, title, body string) error {
+	switch f.Type {
+	case "telegram":
+		token := strings.TrimSpace(f.Config["bot_token"])
+		chatID := strings.TrimSpace(f.Config["chat_id"])
+		if token == "" || chatID == "" {
+			return fmt.Errorf("telegram bot_token and chat_id are required")
+		}
+		apiBase := strings.TrimRight(strings.TrimSpace(f.Config["api_base"]), "/")
+		if apiBase == "" {
+			apiBase = "https://api.telegram.org"
+		}
+		return postJSON(ctx, fmt.Sprintf("%s/bot%s/sendMessage", apiBase, token), map[string]any{
+			"chat_id": chatID,
+			"text":    fmt.Sprintf("%s\n\n%s", title, body),
+		}, nil)
+	case "feishu":
+		hook := strings.TrimSpace(f.Config["webhook_url"])
+		if hook == "" {
+			return fmt.Errorf("feishu webhook_url is required")
+		}
+		payload := map[string]any{
+			"msg_type": "text",
+			"content":  map[string]string{"text": fmt.Sprintf("%s\n%s", title, body)},
+		}
+		if secret := strings.TrimSpace(f.Config["secret"]); secret != "" {
+			ts := fmt.Sprintf("%d", time.Now().Unix())
+			mac := hmac.New(sha256.New, []byte(ts+"\n"+secret))
+			payload["timestamp"] = ts
+			payload["sign"] = base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		}
+		return postJSON(ctx, hook, payload, nil)
+	case "wecom":
+		hook := strings.TrimSpace(f.Config["webhook_url"])
+		if hook == "" {
+			return fmt.Errorf("wecom webhook_url is required")
+		}
+		return postJSON(ctx, hook, map[string]any{
+			"msgtype": "text",
+			"text":    map[string]string{"content": fmt.Sprintf("%s\n%s", title, body)},
+		}, nil)
+	case "dingtalk":
+		hook := strings.TrimSpace(f.Config["webhook_url"])
+		if hook == "" {
+			return fmt.Errorf("dingtalk webhook_url is required")
+		}
+		if secret := strings.TrimSpace(f.Config["secret"]); secret != "" {
+			ts := fmt.Sprintf("%d", time.Now().UnixMilli())
+			mac := hmac.New(sha256.New, []byte(secret))
+			mac.Write([]byte(ts + "\n" + secret))
+			sign := url.QueryEscape(base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+			sep := "?"
+			if strings.Contains(hook, "?") {
+				sep = "&"
+			}
+			hook = fmt.Sprintf("%s%stimestamp=%s&sign=%s", hook, sep, ts, sign)
+		}
+		return postJSON(ctx, hook, map[string]any{
+			"msgtype": "text",
+			"text":    map[string]string{"content": fmt.Sprintf("%s\n%s", title, body)},
+		}, nil)
+	case "bark":
+		server := strings.TrimRight(strings.TrimSpace(f.Config["server_url"]), "/")
+		if server == "" {
+			server = "https://api.day.app"
+		}
+		deviceKey := strings.TrimSpace(f.Config["device_key"])
+		if deviceKey == "" {
+			return fmt.Errorf("bark device_key is required")
+		}
+		return postJSON(ctx, server+"/push", map[string]any{
+			"device_key": deviceKey,
+			"title":      title,
+			"body":       body,
+			"group":      "M-SMS",
+		}, nil)
+	case "webhook":
+		endpoint := strings.TrimSpace(f.Config["url"])
+		if endpoint == "" {
+			return fmt.Errorf("webhook url is required")
+		}
+		headers := map[string]string{}
+		if token := strings.TrimSpace(f.Config["auth_header"]); token != "" {
+			headers["Authorization"] = token
+		}
+		return postJSON(ctx, endpoint, map[string]any{
+			"event":     eventType,
+			"title":     title,
+			"body":      body,
+			"timestamp": time.Now().UTC().Format(time.RFC3339),
+		}, headers)
+	default:
+		return fmt.Errorf("unsupported forwarder type: %s", f.Type)
+	}
+}
+
 func postJSON(ctx context.Context, endpoint string, payload any, headers map[string]string) error {
 	raw, err := json.Marshal(payload)
 	if err != nil {

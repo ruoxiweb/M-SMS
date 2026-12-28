@@ -31,14 +31,21 @@ type Manager struct {
 	reassembler  *pdu.Reassembler
 	vowifiRunner *vowifi.Runner
 
-	mu          sync.RWMutex
-	devices     map[string]*serialDevice // keyed by port path
-	bySlot      map[string]*serialDevice // keyed by slot ID
-	pcscBySlot  map[string]string        // slot ID -> PC/SC reader name
-	pcscSlots   map[string]string        // PC/SC reader name -> slot ID
+	mu            sync.RWMutex
+	devices       map[string]*serialDevice // keyed by port path
+	bySlot        map[string]*serialDevice // keyed by slot ID
+	pcscBySlot    map[string]string        // slot ID -> PC/SC reader name
+	pcscSlots     map[string]string        // PC/SC reader name -> slot ID
+	vowifiWatches map[string]*vowifiWatch  // per-slot auto-retry & radio failover state
 
 	rootCtx context.Context
 	stopCh  chan struct{}
+}
+
+type vowifiWatch struct {
+	manualStop bool
+	retryCount int
+	gen        uint64
 }
 
 type serialDevice struct {
@@ -64,12 +71,13 @@ func NewManager(st *store.Store, emit EventFunc) *Manager {
 		emit:         emit,
 		reassembler:  pdu.NewReassembler(),
 		vowifiRunner: vowifi.NewRunner(),
-		devices:      make(map[string]*serialDevice),
-		bySlot:       make(map[string]*serialDevice),
-		pcscBySlot:   make(map[string]string),
-		pcscSlots:    make(map[string]string),
-		rootCtx:      context.Background(),
-		stopCh:       make(chan struct{}),
+		devices:       make(map[string]*serialDevice),
+		bySlot:        make(map[string]*serialDevice),
+		pcscBySlot:    make(map[string]string),
+		pcscSlots:     make(map[string]string),
+		vowifiWatches: make(map[string]*vowifiWatch),
+		rootCtx:       context.Background(),
+		stopCh:        make(chan struct{}),
 	}
 }
 
@@ -87,6 +95,7 @@ func (m *Manager) Start(ctx context.Context) {
 
 	go m.scanLoop(ctx)
 	go m.flushMultipartLoop(ctx)
+	go m.dailyReportLoop(ctx)
 }
 
 func (m *Manager) Stop() {
@@ -169,12 +178,19 @@ func (m *Manager) scanOnce(ctx context.Context) {
 	for _, dev := range removed {
 		dev.close()
 		if dev.slotID != "" {
+			m.markVoWiFiManualStop(dev.slotID)
+			m.vowifiRunner.Stop(dev.slotID)
 			if sl, err := m.store.GetSlot(dev.slotID); err == nil && sl != nil && !sl.Virtual {
+				wasOnline := sl.Status == "online" || sl.Status == "no_sim"
 				sl.Status = "offline"
 				sl.NetworkType = "Offline"
 				sl.SignalPercent = 0
+				sl.VoWiFi.IMSState = "idle"
 				_ = m.store.UpsertSlot(*sl)
 				m.emit(model.Event{Type: "slot_update", Payload: sl, Timestamp: time.Now()})
+				if wasOnline {
+					go m.notifyDeviceStatus(*sl, false)
+				}
 			}
 		}
 	}
@@ -219,6 +235,7 @@ func (m *Manager) scanPCSC(ctx context.Context) {
 	m.mu.Unlock()
 
 	for _, slotID := range removedSlots {
+		m.markVoWiFiManualStop(slotID)
 		m.vowifiRunner.Stop(slotID)
 		if sl, err := m.store.GetSlot(slotID); err == nil && sl != nil && !sl.Virtual {
 			sl.Status = "offline"
@@ -226,6 +243,7 @@ func (m *Manager) scanPCSC(ctx context.Context) {
 			sl.VoWiFi.IMSState = "idle"
 			_ = m.store.UpsertSlot(*sl)
 			m.emit(model.Event{Type: "slot_update", Payload: sl, Timestamp: time.Now()})
+			go m.notifyDeviceStatus(*sl, false)
 		}
 	}
 
@@ -307,6 +325,7 @@ func (m *Manager) attachPCSCReader(ctx context.Context, readerName string) {
 
 	_ = m.store.UpsertSlot(slot)
 	m.emit(model.Event{Type: "slot_update", Payload: slot, Timestamp: time.Now()})
+	go m.notifyDeviceStatus(slot, true)
 }
 
 // ReadSIMIdentity performs live USIM/ISIM APDU introspection on an AT modem or PC/SC reader slot.
@@ -363,7 +382,34 @@ func (m *Manager) openSIMTransport(slotID string) (simauth.CardTransport, error)
 }
 
 // ConnectVoWiFi starts the Route A Software VoWiFi engine (SIM APDU -> ePDG IKEv2/EAP-AKA -> ESP -> IMS SIP).
+// When AutoRadioSwitch is enabled, it automatically powers down cellular RF (AT+CFUN=4) once registered,
+// retries up to 3 times on unexpected disconnect/failure, and falls back to SMS-only cellular roaming (data disabled).
 func (m *Manager) ConnectVoWiFi(slotID string) error {
+	m.mu.Lock()
+	w := m.vowifiWatches[slotID]
+	if w == nil {
+		w = &vowifiWatch{}
+		m.vowifiWatches[slotID] = w
+	}
+	w.manualStop = false
+	w.retryCount = 0
+	w.gen++
+	gen := w.gen
+	m.mu.Unlock()
+
+	return m.startVoWiFiAttempt(slotID, gen)
+}
+
+func (m *Manager) markVoWiFiManualStop(slotID string) {
+	m.mu.Lock()
+	if w, ok := m.vowifiWatches[slotID]; ok {
+		w.manualStop = true
+		w.gen++
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) startVoWiFiAttempt(slotID string, gen uint64) error {
 	sl, err := m.store.GetSlot(slotID)
 	if err != nil || sl == nil {
 		return fmt.Errorf("slot not found")
@@ -373,6 +419,8 @@ func (m *Manager) ConnectVoWiFi(slotID string) error {
 		sl.VoWiFi.Enabled = true
 		sl.VoWiFi.IMSState = "registered"
 		sl.VoWiFi.LastError = ""
+		sl.VoWiFi.CellularFallback = false
+		sl.VoWiFi.RetryCount = 0
 		_ = m.store.UpsertSlot(*sl)
 		m.emit(model.Event{Type: "slot_update", Payload: sl, Timestamp: time.Now()})
 		m.emit(model.Event{
@@ -400,15 +448,37 @@ func (m *Manager) ConnectVoWiFi(slotID string) error {
 				if state == "idle" || state == "error" {
 					_ = tr.Close()
 				}
-				if cur, err := m.store.GetSlot(slotID); err == nil && cur != nil {
-					cur.VoWiFi.Enabled = true
-					cur.VoWiFi.IMSState = state
-					cur.VoWiFi.LastError = errMsg
-					if state == "registered" {
+				cur, err := m.store.GetSlot(slotID)
+				if err != nil || cur == nil {
+					return
+				}
+				cur.VoWiFi.Enabled = true
+				cur.VoWiFi.IMSState = state
+				cur.VoWiFi.LastError = errMsg
+
+				if state == "registered" {
+					cur.VoWiFi.CellularFallback = false
+					cur.VoWiFi.RetryCount = 0
+					m.mu.Lock()
+					if w := m.vowifiWatches[slotID]; w != nil && w.gen == gen {
+						w.retryCount = 0
+					}
+					_, isAT := m.bySlot[slotID]
+					m.mu.Unlock()
+
+					if cur.VoWiFi.AutoRadioSwitch && isAT {
+						cur.NetworkType = "VoWiFi (蜂窝已关)"
+						go m.disableCellularRadio(slotID)
+					} else {
 						cur.NetworkType = "VoWiFi (IMS OK)"
 					}
-					_ = m.store.UpsertSlot(*cur)
-					m.emit(model.Event{Type: "slot_update", Payload: cur, Timestamp: time.Now()})
+				}
+
+				_ = m.store.UpsertSlot(*cur)
+				m.emit(model.Event{Type: "slot_update", Payload: cur, Timestamp: time.Now()})
+
+				if state == "error" {
+					go m.handleVoWiFiFailure(slotID, gen, errMsg)
 				}
 			},
 			OnLog: func(line string) {
@@ -421,16 +491,146 @@ func (m *Manager) ConnectVoWiFi(slotID string) error {
 			OnSMS: func(fullPDUHex string) {
 				m.handleIncomingPDU(slotID, fullPDUHex, "vowifi")
 			},
+			OnPhoneNumber: func(phone string) {
+				if phone == "" {
+					return
+				}
+				if cur, err := m.store.GetSlot(slotID); err == nil && cur != nil {
+					if strings.TrimSpace(cur.PhoneNumber) == "" {
+						cur.PhoneNumber = phone
+						_ = m.store.UpsertSlot(*cur)
+						m.emit(model.Event{Type: "slot_update", Payload: cur, Timestamp: time.Now()})
+						m.emit(model.Event{
+							Type:      "at_log",
+							Payload:   map[string]string{"slot_id": slotID, "dir": "rx", "line": "[VoWiFi] 已从 IMS 自动回填本机号码: " + phone},
+							Timestamp: time.Now(),
+						})
+					}
+				}
+			},
 		},
 	)
 }
 
+func (m *Manager) emitATLog(slotID, line string) {
+	m.emit(model.Event{
+		Type:      "at_log",
+		Payload:   map[string]string{"slot_id": slotID, "dir": "rx", "line": line},
+		Timestamp: time.Now(),
+	})
+}
+
+func (m *Manager) disableCellularRadio(slotID string) {
+	m.mu.RLock()
+	dev, ok := m.bySlot[slotID]
+	m.mu.RUnlock()
+	if !ok {
+		return
+	}
+	if resp, err := dev.execAT("AT+CFUN=4", 2500*time.Millisecond); err == nil {
+		m.emitATLog(slotID, "[VoWiFi] 智能射频：VoWiFi 注册正常，已自动关闭蜂窝射频 (AT+CFUN=4 -> "+strings.TrimSpace(resp)+")")
+	} else {
+		m.emitATLog(slotID, fmt.Sprintf("[VoWiFi] 智能射频：关闭蜂窝射频失败: %v", err))
+	}
+}
+
+func (m *Manager) restoreCellularRoamingNoData(slotID string) {
+	m.mu.RLock()
+	dev, ok := m.bySlot[slotID]
+	m.mu.RUnlock()
+	if !ok {
+		return
+	}
+	m.emitATLog(slotID, "[VoWiFi] 智能射频：正在关闭移动数据上下文并恢复蜂窝漫游 (仅短信，不漫游数据)...")
+	// Explicitly disable packet data sessions & automatic PDP activation before restoring RF
+	_, _ = dev.execAT("AT+CGACT=0,1", 1500*time.Millisecond)
+	_, _ = dev.execAT("AT+CGAUTO=0", 1000*time.Millisecond)
+	_, _ = dev.execAT("AT+MDIALUP=0,1", 1000*time.Millisecond)
+	resp, err := dev.execAT("AT+CFUN=1", 3000*time.Millisecond)
+	if err != nil {
+		m.emitATLog(slotID, fmt.Sprintf("[VoWiFi] 恢复蜂窝射频失败: %v", err))
+		return
+	}
+	time.Sleep(1500 * time.Millisecond)
+	_, _ = dev.execAT("AT+CGACT=0,1", 1200*time.Millisecond)
+	_, _ = dev.execAT("AT+CMGF=0", 1000*time.Millisecond)
+	_, _ = dev.execAT("AT+CNMI=2,1,0,0,0", 1000*time.Millisecond)
+	m.emitATLog(slotID, "[VoWiFi] 已恢复蜂窝漫游待机（AT+CFUN=1 -> "+strings.TrimSpace(resp)+"，数据连接已关闭）")
+}
+
+func (m *Manager) handleVoWiFiFailure(slotID string, gen uint64, errMsg string) {
+	cur, err := m.store.GetSlot(slotID)
+	if err != nil || cur == nil || !cur.VoWiFi.AutoRadioSwitch {
+		return
+	}
+
+	m.mu.Lock()
+	w := m.vowifiWatches[slotID]
+	_, isAT := m.bySlot[slotID]
+	_, isPCSC := m.pcscBySlot[slotID]
+	if w == nil || w.manualStop || w.gen != gen || (!isAT && !isPCSC) {
+		m.mu.Unlock()
+		return
+	}
+	w.retryCount++
+	attempt := w.retryCount
+	m.mu.Unlock()
+
+	if attempt <= 3 {
+		cur.VoWiFi.RetryCount = attempt
+		_ = m.store.UpsertSlot(*cur)
+		m.emit(model.Event{Type: "slot_update", Payload: cur, Timestamp: time.Now()})
+		backoff := time.Duration(attempt*5) * time.Second
+		m.emitATLog(slotID, fmt.Sprintf("[VoWiFi] 通道异常 (%s)，%ds 后自动第 %d/3 次重连...", errMsg, int(backoff.Seconds()), attempt))
+
+		select {
+		case <-time.After(backoff):
+		case <-m.stopCh:
+			return
+		case <-m.rootCtx.Done():
+			return
+		}
+
+		// Re-check watch generation and manualStop before retrying
+		m.mu.RLock()
+		w2 := m.vowifiWatches[slotID]
+		cancelled := w2 == nil || w2.manualStop || w2.gen != gen
+		m.mu.RUnlock()
+		if cancelled {
+			return
+		}
+		if err := m.startVoWiFiAttempt(slotID, gen); err != nil {
+			m.emitATLog(slotID, fmt.Sprintf("[VoWiFi] 第 %d/3 次重连启动失败: %v", attempt, err))
+			go m.handleVoWiFiFailure(slotID, gen, err.Error())
+		}
+		return
+	}
+
+	// All 3 retries failed -> fallback to cellular roaming (no mobile data) on AT modem slots
+	m.emitATLog(slotID, "[VoWiFi] 连续重试 3 次均失败，触发蜂窝漫游兜底（已禁用移动数据漫游）")
+	if isAT {
+		m.restoreCellularRoamingNoData(slotID)
+	}
+	if fresh, err := m.store.GetSlot(slotID); err == nil && fresh != nil {
+		fresh.VoWiFi.CellularFallback = isAT
+		fresh.VoWiFi.RetryCount = 3
+		if isAT {
+			fresh.NetworkType = "蜂窝漫游兜底 (无数据)"
+		}
+		_ = m.store.UpsertSlot(*fresh)
+		m.emit(model.Event{Type: "slot_update", Payload: fresh, Timestamp: time.Now()})
+		m.notifyVoWiFiFallback(*fresh, errMsg)
+	}
+}
+
 // DisconnectVoWiFi stops an active Route A VoWiFi tunnel on a slot.
 func (m *Manager) DisconnectVoWiFi(slotID string) error {
+	m.markVoWiFiManualStop(slotID)
 	m.vowifiRunner.Stop(slotID)
 	if cur, err := m.store.GetSlot(slotID); err == nil && cur != nil {
 		cur.VoWiFi.IMSState = "idle"
 		cur.VoWiFi.LastError = ""
+		cur.VoWiFi.RetryCount = 0
 		_ = m.store.UpsertSlot(*cur)
 		m.emit(model.Event{Type: "slot_update", Payload: cur, Timestamp: time.Now()})
 	}
@@ -493,6 +693,15 @@ func (m *Manager) attachPort(parentCtx context.Context, portPath string) {
 		_, _ = dev.execAT("AT+CMGF=0", 800*time.Millisecond)
 		_, _ = dev.execAT("AT+CNMI=2,1,0,0,0", 800*time.Millisecond)
 		m.syncStoredSMS(dev, slot)
+		go m.notifyDeviceStatus(slot, true)
+
+		// Auto-connect VoWiFi when slot has AutoRadioSwitch enabled
+		if slot.VoWiFi.Enabled && slot.VoWiFi.AutoRadioSwitch && (slot.Mode == "vowifi" || slot.Mode == "dual") {
+			go func(id string) {
+				time.Sleep(2 * time.Second)
+				_ = m.ConnectVoWiFi(id)
+			}(slot.ID)
+		}
 	}
 
 	// Start per-device URC & periodic status polling loop
@@ -673,6 +882,16 @@ func (m *Manager) pollDeviceStatus(dev *serialDevice, bridgeResp, atResp string)
 		slot.Mode = existing.Mode
 		slot.VoWiFi = existing.VoWiFi
 		slot.CreatedAt = existing.CreatedAt
+		// Keep accurate network status display when cellular RF is off for pure VoWiFi or in fallback roaming
+		if slot.VoWiFi.IMSState == "registered" {
+			if slot.VoWiFi.AutoRadioSwitch && slot.NetworkType == "Searching" {
+				slot.NetworkType = "VoWiFi (蜂窝已关)"
+			} else if slot.NetworkType == "Searching" {
+				slot.NetworkType = "VoWiFi (IMS OK)"
+			}
+		} else if slot.VoWiFi.CellularFallback && slot.NetworkType == "4G LTE" {
+			slot.NetworkType = "蜂窝漫游兜底 (无数据)"
+		}
 	} else {
 		if slot.Operator != "" && slot.Operator != "Unknown" {
 			slot.Alias = slot.Operator
@@ -684,8 +903,14 @@ func (m *Manager) pollDeviceStatus(dev *serialDevice, bridgeResp, atResp string)
 		if len(slot.IMSI) >= 6 && !strings.HasPrefix(slot.IMSI, "460") {
 			slot.Mode = "vowifi"
 			slot.VoWiFi.Enabled = true
+			slot.VoWiFi.AutoRadioSwitch = true
 			slot.VoWiFi.EPDGHost = vowifi.DeriveEPDGHost(slot.IMSI[:3], slot.IMSI[3:6])
 			slot.VoWiFi.IMSState = "idle"
+			if homeOp := store.FormatOperatorName(slot.IMSI[:6]); homeOp != "" && homeOp != "Unknown" && homeOp != slot.IMSI[:6] {
+				slot.Alias = homeOp
+			} else if homeOp5 := store.FormatOperatorName(slot.IMSI[:5]); homeOp5 != "" && homeOp5 != "Unknown" && homeOp5 != slot.IMSI[:5] {
+				slot.Alias = homeOp5
+			}
 		}
 	}
 
